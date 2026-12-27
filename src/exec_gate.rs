@@ -218,8 +218,12 @@ pub fn exec_verified_command(request: &ExecGateRequest) -> Result<ExecGateOutcom
     #[cfg(target_os = "linux")]
     let status = {
         use std::os::unix::io::AsRawFd;
+        use std::os::unix::process::CommandExt;
         let exec_fd_path = format!("/proc/self/fd/{}", pinned_file.as_raw_fd());
-        let status = Command::new(&exec_fd_path).args(&request.args).status()?;
+        let status = Command::new(&exec_fd_path)
+            .arg0(&request.executable)
+            .args(&request.args)
+            .status()?;
         // Keep `pinned_file` alive until child exits.
         drop(pinned_file);
         status
