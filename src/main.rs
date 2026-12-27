@@ -16,7 +16,7 @@ use veil_presign::{
 #[derive(Debug, Parser)]
 #[command(
     name = "veil-presign",
-    version,
+    version = concat!(env!("CARGO_PKG_VERSION"), " (commit ", env!("VEIL_GIT_SHA"), ")"),
     about = "Fail-closed pure-Rust pre-execution and pre-load cryptographic admission gate (L1-L7)"
 )]
 struct Cli {
