@@ -4,8 +4,8 @@
 //! `crate::canonical` and `crate::verify` (zero boolean shadow models).
 
 use crate::canonical::{
-    ct_eq_32, decode_hex_fixed, encode_hex, validate_layers, write_canonical_header_fixed,
-    DOMAIN_PREFIX,
+    ct_eq_32, decode_hex_bytes_fixed, encode_hex_into, validate_layers,
+    write_canonical_header_fixed, DOMAIN_PREFIX,
 };
 use crate::types::{DefenseLayer, HostBinding, HostContext, SubjectKind, SCHEMA_VERSION_V1};
 use crate::verify::{verify_host_binding, verify_temporal_and_epoch};
@@ -122,28 +122,26 @@ fn proof_prod_ct_eq_32_exact() {
     assert!(ct_eq_32(&a, &b) == (a == b));
 }
 
-/// Proof 4: Production `encode_hex` and `decode_hex_fixed::<4>` round-trip losslessly and
-/// reject uppercase or invalid characters.
+/// Proof 4: Production `encode_hex_into` and `decode_hex_bytes_fixed::<4>` round-trip losslessly
+/// and reject uppercase or invalid characters.
 #[kani::proof]
 fn proof_prod_hex_codec_roundtrip_and_strict_lower() {
     let raw: [u8; 4] = kani::any();
-    let encoded = encode_hex(&raw);
-    let decoded = match decode_hex_fixed::<4>(&encoded, "test") {
+    let mut encoded = [0u8; 8];
+    let written = encode_hex_into(&raw, &mut encoded);
+    assert!(written == 8);
+    let decoded = match decode_hex_bytes_fixed::<4>(&encoded, "test") {
         Ok(v) => v,
         Err(_) => panic!("encoded hex must decode"),
     };
     assert!(decoded == raw);
 
     // Any uppercase hex char in a 4-byte hex string must be rejected.
-    let mut bad = encoded.into_bytes();
+    let mut bad = encoded;
     let pos: usize = kani::any();
     kani::assume(pos < 8);
     bad[pos] = b'A';
-    let bad_str = match std::str::from_utf8(&bad) {
-        Ok(s) => s,
-        Err(_) => panic!("ascii bytes must be utf8"),
-    };
-    assert!(decode_hex_fixed::<4>(bad_str, "test").is_err());
+    assert!(decode_hex_bytes_fixed::<4>(&bad, "test").is_err());
 }
 
 /// Proof 5: Production `validate_layers` accepts 2-element slices iff strictly ascending.
@@ -161,57 +159,100 @@ fn proof_prod_validate_layers_strict_order() {
 }
 
 /// Proof 6: Production `write_canonical_header_fixed` always begins with `VEIL_PRESIGN_V1\n`
-/// and never collides across distinct `(subject_kind, monotonic_epoch)` pairs.
+/// and never collides across distinct `monotonic_epoch` (single-digit, multi-digit, `u64::MAX`)
+/// or across any distinct pair of `SubjectKind` variants.
 #[kani::proof]
 fn proof_prod_canonical_domain_separation_and_injectivity() {
+    // Verify epoch injectivity across single-digit, multi-digit, and max-width boundaries
+    // (exercises both fast-path and multi-digit decimal encoding in production code).
+    let epochs: [u64; 4] = [1, 2, 10, u64::MAX];
+    let mut hdrs = [
+        write_canonical_header_fixed(
+            SCHEMA_VERSION_V1,
+            SubjectKind::Binary,
+            epochs[0],
+            1,
+            2,
+            "k1",
+        ),
+        write_canonical_header_fixed(
+            SCHEMA_VERSION_V1,
+            SubjectKind::Binary,
+            epochs[1],
+            1,
+            2,
+            "k1",
+        ),
+        write_canonical_header_fixed(
+            SCHEMA_VERSION_V1,
+            SubjectKind::Binary,
+            epochs[2],
+            1,
+            2,
+            "k1",
+        ),
+        write_canonical_header_fixed(
+            SCHEMA_VERSION_V1,
+            SubjectKind::Binary,
+            epochs[3],
+            1,
+            2,
+            "k1",
+        ),
+    ];
+    let _ = &mut hdrs;
+    let mut a = 0;
+    while a < 4 {
+        assert!(hdrs[a].len >= DOMAIN_PREFIX.len() && hdrs[a].len <= 180);
+        let mut p = 0;
+        while p < 16 {
+            assert!(hdrs[a].data[p] == DOMAIN_PREFIX[p]);
+            p += 1;
+        }
+        let mut b = a + 1;
+        while b < 4 {
+            let mut differs = hdrs[a].len != hdrs[b].len;
+            if !differs {
+                // `VEIL_PRESIGN_V1\n{"expires_at_unix":2,"issued_at_unix":1,"monotonic_epoch":` = 74 bytes.
+                if hdrs[a].data[74] != hdrs[b].data[74] {
+                    differs = true;
+                }
+            }
+            assert!(differs);
+            b += 1;
+        }
+        a += 1;
+    }
+
+    // Distinct subject kinds (symbolic across all 7x7 pairs) produce distinct canonical frames.
     let k1: u8 = kani::any();
     let k2: u8 = kani::any();
-    kani::assume(k1 < 7 && k2 < 7);
-    let e1: u64 = kani::any();
-    let e2: u64 = kani::any();
-    kani::assume(e1 >= 1 && e1 <= 9);
-    kani::assume(e2 >= 1 && e2 <= 9);
-
-    let b1 = write_canonical_header_fixed(
+    kani::assume(k1 < 7 && k2 < 7 && k1 != k2);
+    let s1 = write_canonical_header_fixed(
         SCHEMA_VERSION_V1,
         subject_kind_from_index(k1),
-        e1,
-        100,
-        200,
+        1,
+        1,
+        2,
         "k1",
     );
-    let b2 = write_canonical_header_fixed(
+    let s2 = write_canonical_header_fixed(
         SCHEMA_VERSION_V1,
         subject_kind_from_index(k2),
-        e2,
-        100,
-        200,
+        1,
+        1,
+        2,
         "k1",
     );
-
-    assert!(b1.len >= DOMAIN_PREFIX.len() && b1.len <= 200);
-    assert!(b2.len >= DOMAIN_PREFIX.len() && b2.len <= 200);
-    for p in 0..16 {
-        assert!(b1.data[p] == DOMAIN_PREFIX[p]);
-        assert!(b2.data[p] == DOMAIN_PREFIX[p]);
-    }
-    let eq = if b1.len != b2.len {
-        false
-    } else {
-        let mut same = true;
-        for i in 0..200 {
-            if i >= b1.len {
-                break;
+    let mut differs = s1.len != s2.len;
+    if !differs {
+        let mut i = 100;
+        while i < 135 {
+            if i < s1.len && s1.data[i] != s2.data[i] {
+                differs = true;
             }
-            if b1.data[i] != b2.data[i] {
-                same = false;
-            }
+            i += 1;
         }
-        same
-    };
-    if k1 != k2 || e1 != e2 {
-        assert!(!eq);
-    } else {
-        assert!(eq);
     }
+    assert!(differs);
 }

@@ -8,13 +8,23 @@ pub const DOMAIN_PREFIX: &[u8] = b"VEIL_PRESIGN_V1\n";
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
-pub fn encode_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX_LOWER[(b >> 4) as usize] as char);
-        out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
+pub fn encode_hex_into(bytes: &[u8], out: &mut [u8]) -> usize {
+    let n = bytes.len();
+    let mut i = 0;
+    while i < n && (i * 2 + 1) < out.len() {
+        let b = bytes[i];
+        out[i * 2] = HEX_LOWER[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
+        i += 1;
     }
-    out
+    i * 2
+}
+
+pub fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = vec![0u8; bytes.len() * 2];
+    let written = encode_hex_into(bytes, &mut out);
+    out.truncate(written);
+    String::from_utf8(out).expect("HEX_LOWER is valid ASCII")
 }
 
 #[inline]
@@ -26,11 +36,10 @@ fn decode_hex_nibble_lower(b: u8) -> Option<u8> {
     }
 }
 
-pub fn decode_hex_fixed<const N: usize>(
-    input: &str,
+pub fn decode_hex_bytes_fixed<const N: usize>(
+    bytes: &[u8],
     field: &'static str,
 ) -> Result<[u8; N], PresignError> {
-    let bytes = input.as_bytes();
     if bytes.len() != N * 2 {
         return Err(PresignError::InvalidHex {
             field,
@@ -52,6 +61,13 @@ pub fn decode_hex_fixed<const N: usize>(
         i += 1;
     }
     Ok(out)
+}
+
+pub fn decode_hex_fixed<const N: usize>(
+    input: &str,
+    field: &'static str,
+) -> Result<[u8; N], PresignError> {
+    decode_hex_bytes_fixed(input.as_bytes(), field)
 }
 
 #[inline]
@@ -241,10 +257,12 @@ impl CanonicalHeaderBuf {
 
     #[inline]
     pub fn push_slice(&mut self, s: &[u8]) {
-        let avail = 256 - self.len;
-        let n = if s.len() < avail { s.len() } else { avail };
-        self.data[self.len..self.len + n].copy_from_slice(&s[..n]);
-        self.len += n;
+        let mut i = 0;
+        while i < s.len() && self.len < 256 {
+            self.data[self.len] = s[i];
+            self.len += 1;
+            i += 1;
+        }
     }
 
     pub fn push_u64_decimal(&mut self, mut val: u64) {
