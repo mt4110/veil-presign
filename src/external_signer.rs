@@ -95,13 +95,16 @@ pub struct ExternalSignerAttestationReport {
 
 /// Cryptographic verifier for hardware attestation evidence (Secure Enclave, TPM 2.0, FIDO2).
 /// Implementations must verify that `attestation_blob` chains to a trusted hardware root
-/// and cryptographically binds `tier`, `key_id`, and `public_key`.
+/// and cryptographically binds `tier`, `key_id`, `public_key`, `canonical_msg_sha256`,
+/// and `ed25519_signature` so attestations cannot be replayed across payloads.
 pub trait HardwareAttestationVerifier {
     fn verify_attestation(
         &self,
         tier: AttestationTier,
         key_id: &str,
         public_key: &[u8; 32],
+        canonical_msg_sha256: &[u8; 32],
+        ed25519_signature: &[u8; 64],
         attestation_blob: &[u8],
     ) -> Result<(), PresignError>;
 }
@@ -353,6 +356,7 @@ pub fn validate_external_signer_response_with_verifier(
     verifying_key
         .verify_strict(canonical_msg, &signature)
         .map_err(|_| PresignError::SignatureInvalid)?;
+    let canonical_msg_sha256 = sha256_bytes(canonical_msg);
 
     let (attestation_blob_sha256, attestation_verified) = if response.attestation_tier.is_hardware()
     {
@@ -383,6 +387,8 @@ pub fn validate_external_signer_response_with_verifier(
             response.attestation_tier,
             &response.key_id,
             verifying_key.as_bytes(),
+            &canonical_msg_sha256,
+            &sig_bytes,
             &decoded,
         )?;
         (Some(encode_hex(&sha256_bytes(&decoded))), true)
@@ -393,7 +399,7 @@ pub fn validate_external_signer_response_with_verifier(
                     .to_string(),
             ));
         }
-        if require_hw_attestation {
+        if require_hw_attestation || hw_verifier.is_some() {
             return Err(PresignError::AttestationPolicyViolation(
                 "hardware attestation required, but signer reported sw_ed25519".to_string(),
             ));
@@ -1027,6 +1033,8 @@ mod tests {
                 tier: AttestationTier,
                 key_id: &str,
                 public_key: &[u8; 32],
+                canonical_msg_sha256: &[u8; 32],
+                ed25519_signature: &[u8; 64],
             ) -> [u8; 32] {
                 let mut input = Vec::new();
                 input.extend_from_slice(tier.as_str().as_bytes());
@@ -1034,6 +1042,8 @@ mod tests {
                 input.extend_from_slice(key_id.as_bytes());
                 input.push(b':');
                 input.extend_from_slice(public_key);
+                input.extend_from_slice(canonical_msg_sha256);
+                input.extend_from_slice(ed25519_signature);
                 sha256_bytes(&input)
             }
         }
@@ -1044,6 +1054,8 @@ mod tests {
                 tier: AttestationTier,
                 key_id: &str,
                 public_key: &[u8; 32],
+                canonical_msg_sha256: &[u8; 32],
+                ed25519_signature: &[u8; 64],
                 attestation_blob: &[u8],
             ) -> Result<(), PresignError> {
                 if attestation_blob.len() != 32 {
@@ -1051,11 +1063,18 @@ mod tests {
                         "unexpected attestation blob length".to_string(),
                     ));
                 }
-                let expected = Self::expected_blob(tier, key_id, public_key);
+                let expected = Self::expected_blob(
+                    tier,
+                    key_id,
+                    public_key,
+                    canonical_msg_sha256,
+                    ed25519_signature,
+                );
                 let actual: [u8; 32] = attestation_blob.try_into().expect("checked 32 bytes");
                 if !ct_eq_32(&expected, &actual) {
                     return Err(PresignError::AttestationPolicyViolation(
-                        "attestation blob does not bind tier, key_id, and public_key".to_string(),
+                        "attestation blob does not bind tier, key_id, public_key, and payload"
+                            .to_string(),
                     ));
                 }
                 Ok(())
@@ -1066,17 +1085,24 @@ mod tests {
         let kp = generate_keypair("hw-verified-key-1").unwrap();
         let other_kp = generate_keypair("hw-verified-key-1").unwrap();
         let msg = b"VEIL_PRESIGN_V1\n{\"test\":true}";
+        let msg_sha = sha256_bytes(msg);
         let sig = kp.signing_key.sign(msg);
+        let sig_bytes = sig.to_bytes();
         let tier = AttestationTier::HwSecureEnclave;
 
-        let valid_blob =
-            BindingHashVerifier::expected_blob(tier, &kp.key_id, kp.verifying_key.as_bytes());
+        let valid_blob = BindingHashVerifier::expected_blob(
+            tier,
+            &kp.key_id,
+            kp.verifying_key.as_bytes(),
+            &msg_sha,
+            &sig_bytes,
+        );
         let valid_resp = ExternalSignerResponse {
             schema: SIGNER_RES_SCHEMA_V1.to_string(),
             algorithm: "ed25519".to_string(),
             key_id: kp.key_id.clone(),
             public_key_hex: encode_hex(kp.verifying_key.as_bytes()),
-            signature_hex: encode_hex(&sig.to_bytes()),
+            signature_hex: encode_hex(&sig_bytes),
             attestation_tier: tier,
             attestation_blob_b64: Some(encode_b64(&valid_blob)),
         };
@@ -1098,9 +1124,51 @@ mod tests {
             Some(encode_hex(&sha256_bytes(&valid_blob)))
         );
 
+        // Configuring a hw_verifier must reject sw_ed25519 even if require_hw_attestation=false.
+        let sw_resp = ExternalSignerResponse {
+            attestation_tier: AttestationTier::SwEd25519,
+            attestation_blob_b64: None,
+            ..valid_resp.clone()
+        };
+        assert!(matches!(
+            validate_external_signer_response_with_verifier(
+                &sw_resp,
+                &kp.key_id,
+                msg,
+                None,
+                false,
+                Some(&verifier),
+            ),
+            Err(PresignError::AttestationPolicyViolation(_))
+        ));
+
+        // Replaying the valid blob onto a different payload signed by the SAME Ed25519 key must fail.
+        let msg2 = b"VEIL_PRESIGN_V1\n{\"test\":false}";
+        let sig2 = kp.signing_key.sign(msg2);
+        let replay_resp = ExternalSignerResponse {
+            signature_hex: encode_hex(&sig2.to_bytes()),
+            ..valid_resp.clone()
+        };
+        assert!(matches!(
+            validate_external_signer_response_with_verifier(
+                &replay_resp,
+                &kp.key_id,
+                msg2,
+                None,
+                true,
+                Some(&verifier),
+            ),
+            Err(PresignError::AttestationPolicyViolation(_))
+        ));
+
         // Blob bound to a different public key must be rejected fail-closed.
-        let wrong_key_blob =
-            BindingHashVerifier::expected_blob(tier, &kp.key_id, other_kp.verifying_key.as_bytes());
+        let wrong_key_blob = BindingHashVerifier::expected_blob(
+            tier,
+            &kp.key_id,
+            other_kp.verifying_key.as_bytes(),
+            &msg_sha,
+            &sig_bytes,
+        );
         let mut mismatched_resp = valid_resp;
         mismatched_resp.attestation_blob_b64 = Some(encode_b64(&wrong_key_blob));
         assert!(matches!(

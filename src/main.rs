@@ -9,11 +9,13 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 use veil_presign::{
     exec_verified_command, generate_keypair, handle_stdio_signer_request, hash_file_pinned,
-    load_public_key_file, load_secret_key_file, read_bounded, save_public_key_file,
-    save_secret_key_file, sha256_file, sign_payload, sign_payload_external, verify_envelope,
-    verify_tree_manifest, DefenseLayer, ExecGateRequest, ExternalSignOptions,
-    ExternalSignerTransport, HostBinding, HostContext, PreSignEnvelope, SignRequest, SubjectKind,
-    VerifyOptions, DEFAULT_SIGNER_TIMEOUT_MS, MAX_SIGNER_RESPONSE_BYTES,
+    load_public_key_file, load_se_public_key_file, load_secret_key_file, read_bounded,
+    save_public_key_file, save_secret_key_file, sha256_file, sign_payload,
+    sign_payload_external_with_verifier, verify_envelope, verify_tree_manifest,
+    AppleSecureEnclaveVerifier, DefenseLayer, ExecGateRequest, ExternalSignOptions,
+    ExternalSignerTransport, HardwareAttestationVerifier, HostBinding, HostContext,
+    PreSignEnvelope, SignRequest, SubjectKind, VerifyOptions, DEFAULT_SIGNER_TIMEOUT_MS,
+    MAX_SIGNER_RESPONSE_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -28,6 +30,7 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Generate an Ed25519 keypair (0600 secret key JSON + public key JSON)
     Keygen {
@@ -63,6 +66,8 @@ enum Commands {
         key_id: Option<String>,
         #[arg(long)]
         expected_public_key: Option<PathBuf>,
+        #[arg(long)]
+        se_public_key: Vec<PathBuf>,
         #[arg(long)]
         require_hw_attestation: bool,
         #[arg(long, default_value_t = DEFAULT_SIGNER_TIMEOUT_MS)]
@@ -181,6 +186,7 @@ fn run(cli: Cli) -> Result<i32, String> {
             signer_socket,
             key_id,
             expected_public_key,
+            se_public_key,
             require_hw_attestation,
             signer_timeout_ms,
             attestation_out,
@@ -235,9 +241,9 @@ fn run(cli: Cli) -> Result<i32, String> {
             };
 
             let envelope = if let Some(secret_key_path) = secret_key {
-                if require_hw_attestation {
+                if require_hw_attestation || !se_public_key.is_empty() {
                     return Err(
-                        "--require-hw-attestation cannot be satisfied with local --secret-key"
+                        "--require-hw-attestation / --se-public-key cannot be satisfied with local --secret-key"
                             .to_string(),
                     );
                 }
@@ -303,7 +309,22 @@ fn run(cli: Cli) -> Result<i32, String> {
                     unreachable!("validated mode_count == 1")
                 };
 
-                let outcome = sign_payload_external(
+                let se_verifier = if se_public_key.is_empty() {
+                    None
+                } else {
+                    let pinned = se_public_key
+                        .iter()
+                        .map(|p| load_se_public_key_file(p))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| e.to_string())?;
+                    Some(AppleSecureEnclaveVerifier::new(pinned).map_err(|e| e.to_string())?)
+                };
+                let hw_verifier: Option<&dyn HardwareAttestationVerifier> = se_verifier
+                    .as_ref()
+                    .map(|v| v as &dyn HardwareAttestationVerifier);
+
+                let effective_require_hw = require_hw_attestation || !se_public_key.is_empty();
+                let outcome = sign_payload_external_with_verifier(
                     &SignRequest {
                         subject_kind: kind,
                         subject_sha256: pinned.sha256,
@@ -318,9 +339,10 @@ fn run(cli: Cli) -> Result<i32, String> {
                     &ExternalSignOptions {
                         transport,
                         expected_public_key: expected_pk,
-                        require_hw_attestation,
+                        require_hw_attestation: effective_require_hw,
                         timeout_ms: signer_timeout_ms,
                     },
+                    hw_verifier,
                 )
                 .map_err(|e| e.to_string())?;
 

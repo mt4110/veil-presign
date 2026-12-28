@@ -73,13 +73,38 @@ pub fn save_secret_key_file(path: &Path, material: &KeypairMaterial) -> Result<(
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce)
+            .map_err(|e| PresignError::InvalidKey(format!("CSPRNG failure: {e}")))?;
+        let tmp_name = format!(
+            ".{}.tmp.{}.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("secret"),
+            std::process::id(),
+            encode_hex(&nonce)
+        );
+        let tmp_path = parent.join(tmp_name);
         let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true).mode(0o600);
-        let mut f = opts.open(path)?;
-        f.write_all(serialized.as_bytes())?;
-        f.write_all(b"\n")?;
-        f.sync_all()?;
+        opts.write(true).create_new(true).mode(0o600);
+        let mut f = opts.open(&tmp_path)?;
+        let write_res = (|| -> std::io::Result<()> {
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+            f.write_all(serialized.as_bytes())?;
+            f.write_all(b"\n")?;
+            f.sync_all()
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(PresignError::Io(e));
+        }
+        drop(f);
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(PresignError::Io(e));
+        }
     }
     #[cfg(not(unix))]
     {
@@ -107,6 +132,26 @@ pub fn save_public_key_file(path: &Path, material: &KeypairMaterial) -> Result<(
 }
 
 pub fn load_secret_key_file(path: &Path) -> Result<(String, SigningKey), PresignError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        PresignError::UnsafeTarget(format!("cannot inspect secret key {}: {e}", path.display()))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(PresignError::UnsafeTarget(format!(
+            "secret key must be a regular non-symlink file: {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(PresignError::UnsafeTarget(format!(
+                "secret key {} has overly permissive mode {mode:04o} (must be 0600 or stricter)",
+                path.display()
+            )));
+        }
+    }
     let raw = Zeroizing::new(fs::read_to_string(path)?);
     let parsed: SecretKeyFile = serde_json::from_str(&raw)?;
     if parsed.schema_version != SCHEMA_VERSION_V1 {
@@ -203,4 +248,42 @@ pub fn sign_payload(
         cosign_bundle_sha256: payload.cosign_bundle_sha256,
         signature_hex: encode_hex(&signature.to_bytes()),
     })
+}
+
+#[cfg(all(test, unix))]
+mod permission_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+
+    #[test]
+    fn save_secret_key_replaces_preexisting_0644_with_0600_and_load_rejects_0644() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("key.sec.json");
+        fs::write(&path, b"preexisting").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let kp = generate_keypair("perm-test-1").unwrap();
+        save_secret_key_file(&path, &kp).unwrap();
+
+        let mode = fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "overwrite must produce strict 0600 mode");
+        assert!(load_secret_key_file(&path).is_ok());
+
+        // Weakening permissions to 0644 must fail closed on load
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            load_secret_key_file(&path),
+            Err(PresignError::UnsafeTarget(_))
+        ));
+
+        // Symlinked secret key must fail closed on load
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.path().join("key.link.json");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(matches!(
+            load_secret_key_file(&link),
+            Err(PresignError::UnsafeTarget(_))
+        ));
+    }
 }
