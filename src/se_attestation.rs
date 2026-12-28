@@ -334,7 +334,7 @@ mod tests {
         ed25519_sig: &[u8; 64],
     ) -> (PinnedSeKey, SeAttestationBlobV1) {
         let vk = signing_key.verifying_key();
-        let sec1 = vk.to_encoded_point(false);
+        let sec1 = vk.to_sec1_point(false);
         let se_pub: [u8; 65] = sec1.as_bytes().try_into().expect("65-byte uncompressed");
         let se_label = [0xabu8; 20];
         let msg = se_attestation_binding_message(
