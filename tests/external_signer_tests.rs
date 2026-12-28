@@ -78,6 +78,7 @@ fn cli_external_signer_cmd_roundtrip_and_verify() {
     assert_eq!(report.attestation_blob_sha256, None);
     assert_eq!(report.expected_public_key_matched, Some(true));
     assert!(report.signature_verified);
+    assert!(report.attestation_verified);
 
     let verify_out = Command::new(&bin)
         .args([
@@ -326,6 +327,34 @@ fn nc_c1_4_hanging_command_and_hanging_socket_timeout_cleanly() {
     assert!(
         elapsed_sock < Duration::from_secs(3),
         "hanging socket took too long to time out: {elapsed_sock:?}"
+    );
+
+    // 3. Wrapper shell that spawns a background descendant holding stdout/stderr open and exits immediately
+    let start_desc = Instant::now();
+    let desc_err = sign_payload_external(
+        &req,
+        &ExternalSignOptions {
+            transport: ExternalSignerTransport::Command {
+                program: PathBuf::from("/bin/sh"),
+                args: vec!["-c".to_string(), "sleep 5 & exit 0".to_string()],
+            },
+            expected_public_key: None,
+            require_hw_attestation: false,
+            timeout_ms: 200,
+        },
+    )
+    .unwrap_err();
+    let elapsed_desc = start_desc.elapsed();
+    assert!(
+        matches!(
+            desc_err,
+            PresignError::ExternalSignerTimeout { timeout_ms: 200 }
+        ),
+        "expected descendant-pipe timeout error, got {desc_err:?}"
+    );
+    assert!(
+        elapsed_desc < Duration::from_millis(1500),
+        "descendant holding stdout open stalled past timeout budget: {elapsed_desc:?}"
     );
 }
 

@@ -10,6 +10,7 @@ use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -87,6 +88,20 @@ pub struct ExternalSignerAttestationReport {
     pub attestation_blob_sha256: Option<String>,
     pub expected_public_key_matched: Option<bool>,
     pub signature_verified: bool,
+    pub attestation_verified: bool,
+}
+
+/// Cryptographic verifier for hardware attestation evidence (Secure Enclave, TPM 2.0, FIDO2).
+/// Implementations must verify that `attestation_blob` chains to a trusted hardware root
+/// and cryptographically binds `tier`, `key_id`, and `public_key`.
+pub trait HardwareAttestationVerifier {
+    fn verify_attestation(
+        &self,
+        tier: AttestationTier,
+        key_id: &str,
+        public_key: &[u8; 32],
+        attestation_blob: &[u8],
+    ) -> Result<(), PresignError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,13 +275,35 @@ pub fn validate_signer_timeout_ms(timeout_ms: u64) -> Result<(), PresignError> {
 }
 
 /// Fail-closed validation of an `ExternalSignerResponse` against the canonical signing bytes,
-/// expected `key_id`, optional pinned `TrustedKey`, and hardware attestation policy.
+/// expected `key_id`, optional pinned `TrustedKey`, and hardware attestation policy (without a
+/// hardware attestation verifier, all `hw_*` tiers are rejected fail-closed).
 pub fn validate_external_signer_response(
     response: &ExternalSignerResponse,
     expected_key_id: &str,
     canonical_msg: &[u8],
     expected_public_key: Option<&TrustedKey>,
     require_hw_attestation: bool,
+) -> Result<ExternalSignerAttestationReport, PresignError> {
+    validate_external_signer_response_with_verifier(
+        response,
+        expected_key_id,
+        canonical_msg,
+        expected_public_key,
+        require_hw_attestation,
+        None,
+    )
+}
+
+/// Fail-closed validation of an `ExternalSignerResponse` with an optional cryptographic
+/// `HardwareAttestationVerifier`. Any `hw_*` tier requires both a valid >= 32-byte base64
+/// attestation blob AND a configured `HardwareAttestationVerifier` that accepts the evidence.
+pub fn validate_external_signer_response_with_verifier(
+    response: &ExternalSignerResponse,
+    expected_key_id: &str,
+    canonical_msg: &[u8],
+    expected_public_key: Option<&TrustedKey>,
+    require_hw_attestation: bool,
+    hw_verifier: Option<&dyn HardwareAttestationVerifier>,
 ) -> Result<ExternalSignerAttestationReport, PresignError> {
     if response.schema != SIGNER_RES_SCHEMA_V1 {
         return Err(PresignError::ExternalSigner(format!(
@@ -315,7 +352,8 @@ pub fn validate_external_signer_response(
         .verify_strict(canonical_msg, &signature)
         .map_err(|_| PresignError::SignatureInvalid)?;
 
-    let attestation_blob_sha256 = if response.attestation_tier.is_hardware() {
+    let (attestation_blob_sha256, attestation_verified) = if response.attestation_tier.is_hardware()
+    {
         let b64 = response.attestation_blob_b64.as_deref().ok_or_else(|| {
             PresignError::AttestationPolicyViolation(format!(
                 "hardware attestation tier {} requires attestation_blob_b64",
@@ -333,7 +371,19 @@ pub fn validate_external_signer_response(
                 decoded.len()
             )));
         }
-        Some(encode_hex(&sha256_bytes(&decoded)))
+        let verifier = hw_verifier.ok_or_else(|| {
+            PresignError::AttestationPolicyViolation(
+                "hardware attestation tier requires a configured hardware attestation verifier/trust root"
+                    .to_string(),
+            )
+        })?;
+        verifier.verify_attestation(
+            response.attestation_tier,
+            &response.key_id,
+            verifying_key.as_bytes(),
+            &decoded,
+        )?;
+        (Some(encode_hex(&sha256_bytes(&decoded))), true)
     } else {
         if response.attestation_blob_b64.is_some() {
             return Err(PresignError::AttestationPolicyViolation(
@@ -346,7 +396,7 @@ pub fn validate_external_signer_response(
                 "hardware attestation required, but signer reported sw_ed25519".to_string(),
             ));
         }
-        None
+        (None, true)
     };
 
     Ok(ExternalSignerAttestationReport {
@@ -357,7 +407,15 @@ pub fn validate_external_signer_response(
         attestation_blob_sha256,
         expected_public_key_matched,
         signature_verified: true,
+        attestation_verified,
     })
+}
+
+fn remaining_budget(deadline: Instant, timeout_ms: u64) -> Result<Duration, PresignError> {
+    match deadline.checked_duration_since(Instant::now()) {
+        Some(rem) if !rem.is_zero() => Ok(rem),
+        _ => Err(PresignError::ExternalSignerTimeout { timeout_ms }),
+    }
 }
 
 fn invoke_command_signer(
@@ -366,6 +424,8 @@ fn invoke_command_signer(
     request_json: &[u8],
     timeout_ms: u64,
 ) -> Result<ExternalSignerResponse, PresignError> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
@@ -389,8 +449,25 @@ fn invoke_command_signer(
         PresignError::ExternalSigner("failed to capture signer stderr".to_string())
     })?;
 
-    let stdout_handle = thread::spawn(move || read_bounded(stdout, MAX_SIGNER_RESPONSE_BYTES));
-    let stderr_handle = thread::spawn(move || {
+    let (stdin_tx, stdin_rx) = mpsc::channel();
+    let req_owned = request_json.to_vec();
+    thread::spawn(move || {
+        let res = stdin
+            .write_all(&req_owned)
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush());
+        drop(stdin);
+        let _ = stdin_tx.send(res);
+    });
+
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let res = read_bounded(stdout, MAX_SIGNER_RESPONSE_BYTES);
+        let _ = stdout_tx.send(res);
+    });
+
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    thread::spawn(move || {
         let mut captured = Vec::new();
         let mut buf = [0u8; 1024];
         let mut reader = stderr;
@@ -407,27 +484,9 @@ fn invoke_command_signer(
                 Err(_) => break,
             }
         }
-        String::from_utf8_lossy(&captured).trim().to_string()
+        let _ = stderr_tx.send(String::from_utf8_lossy(&captured).trim().to_string());
     });
 
-    let write_res = stdin
-        .write_all(request_json)
-        .and_then(|()| stdin.write_all(b"\n"))
-        .and_then(|()| stdin.flush());
-    drop(stdin);
-    if let Err(e) = write_res {
-        if e.kind() != ErrorKind::BrokenPipe {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
-            return Err(PresignError::ExternalSigner(format!(
-                "failed writing request to signer stdin: {e}"
-            )));
-        }
-    }
-
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let status = loop {
         match child.try_wait()? {
             Some(status) => break status,
@@ -436,8 +495,8 @@ fn invoke_command_signer(
                 if now >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
+                    // Do not join I/O helper threads on timeout: a forked descendant
+                    // may still hold inherited pipe file descriptors open.
                     return Err(PresignError::ExternalSignerTimeout { timeout_ms });
                 }
                 let remaining = deadline.saturating_duration_since(now);
@@ -446,10 +505,46 @@ fn invoke_command_signer(
         }
     };
 
-    let stdout_bytes = stdout_handle.join().map_err(|_| {
-        PresignError::ExternalSigner("signer stdout reader thread panicked".into())
-    })??;
-    let stderr_text = stderr_handle.join().unwrap_or_default();
+    let rem = remaining_budget(deadline, timeout_ms)?;
+    match stdin_rx.recv_timeout(rem) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) if e.kind() == ErrorKind::BrokenPipe => {}
+        Ok(Err(e)) => {
+            return Err(PresignError::ExternalSigner(format!(
+                "failed writing request to signer stdin: {e}"
+            )));
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            return Err(PresignError::ExternalSignerTimeout { timeout_ms });
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            return Err(PresignError::ExternalSigner(
+                "signer stdin writer thread terminated unexpectedly".to_string(),
+            ));
+        }
+    }
+
+    let rem = remaining_budget(deadline, timeout_ms)?;
+    let stdout_bytes = match stdout_rx.recv_timeout(rem) {
+        Ok(res) => res?,
+        Err(RecvTimeoutError::Timeout) => {
+            return Err(PresignError::ExternalSignerTimeout { timeout_ms });
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            return Err(PresignError::ExternalSigner(
+                "signer stdout reader thread terminated unexpectedly".to_string(),
+            ));
+        }
+    };
+
+    let rem = remaining_budget(deadline, timeout_ms)?;
+    let stderr_text = match stderr_rx.recv_timeout(rem) {
+        Ok(text) => text,
+        Err(RecvTimeoutError::Timeout) => {
+            return Err(PresignError::ExternalSignerTimeout { timeout_ms });
+        }
+        Err(RecvTimeoutError::Disconnected) => String::new(),
+    };
 
     if !status.success() {
         let detail = if stderr_text.is_empty() {
@@ -475,6 +570,8 @@ fn invoke_unix_socket_signer(
     use std::os::unix::fs::FileTypeExt;
     use std::os::unix::net::UnixStream;
 
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+
     let meta = fs::symlink_metadata(path).map_err(|e| {
         PresignError::UnsafeTarget(format!(
             "cannot inspect signer socket {}: {e}",
@@ -494,11 +591,29 @@ fn invoke_unix_socket_signer(
         )));
     }
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let mut stream = UnixStream::connect(path)?;
-    let initial_timeout = Duration::from_millis(timeout_ms);
-    stream.set_write_timeout(Some(initial_timeout))?;
-    stream.set_read_timeout(Some(initial_timeout))?;
+    let (conn_tx, conn_rx) = mpsc::channel();
+    let path_owned = path.clone();
+    thread::spawn(move || {
+        let _ = conn_tx.send(UnixStream::connect(&path_owned));
+    });
+
+    let rem = remaining_budget(deadline, timeout_ms)?;
+    let mut stream = match conn_rx.recv_timeout(rem) {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => return Err(PresignError::Io(e)),
+        Err(RecvTimeoutError::Timeout) => {
+            return Err(PresignError::ExternalSignerTimeout { timeout_ms });
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            return Err(PresignError::ExternalSigner(
+                "unix socket connect helper thread terminated unexpectedly".to_string(),
+            ));
+        }
+    };
+
+    let rem = remaining_budget(deadline, timeout_ms)?;
+    stream.set_write_timeout(Some(rem))?;
+    stream.set_read_timeout(Some(rem))?;
 
     let write_res = stream
         .write_all(request_json)
@@ -515,12 +630,7 @@ fn invoke_unix_socket_signer(
     let mut out = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(PresignError::ExternalSignerTimeout { timeout_ms });
-        };
-        if remaining.is_zero() {
-            return Err(PresignError::ExternalSignerTimeout { timeout_ms });
-        }
+        let remaining = remaining_budget(deadline, timeout_ms)?;
         // Best-effort tighten the kernel read timeout to the remaining budget.
         // On macOS/BSD, setsockopt(SO_RCVTIMEO) returns EINVAL once the peer has
         // already closed the Unix socket even when unread response bytes remain buffered.
@@ -564,6 +674,16 @@ pub fn sign_payload_external(
     request: &SignRequest,
     options: &ExternalSignOptions,
 ) -> Result<ExternalSignOutcome, PresignError> {
+    sign_payload_external_with_verifier(request, options, None)
+}
+
+/// Sign a `SignRequest` using an isolated external signer with an optional
+/// `HardwareAttestationVerifier` for authenticating `hw_*` attestation evidence.
+pub fn sign_payload_external_with_verifier(
+    request: &SignRequest,
+    options: &ExternalSignOptions,
+    hw_verifier: Option<&dyn HardwareAttestationVerifier>,
+) -> Result<ExternalSignOutcome, PresignError> {
     validate_signer_timeout_ms(options.timeout_ms)?;
     let payload = build_presign_payload(request)?;
     let canonical_msg = canonical_signing_bytes(&payload)?;
@@ -586,12 +706,13 @@ pub fn sign_payload_external(
         }
     };
 
-    let attestation_report = validate_external_signer_response(
+    let attestation_report = validate_external_signer_response_with_verifier(
         &response,
         &payload.signer_key_id,
         &canonical_msg,
         options.expected_public_key.as_ref(),
         options.require_hw_attestation,
+        hw_verifier,
     )?;
 
     let envelope = PreSignEnvelope {
@@ -788,15 +909,116 @@ mod tests {
                 Err(PresignError::AttestationPolicyViolation(_))
             ));
 
-            // Valid 32-byte blob succeeds
-            let mut resp_ok = resp_none;
-            resp_ok.attestation_blob_b64 = Some(encode_b64(&[0x42u8; 32]));
-            let report =
-                validate_external_signer_response(&resp_ok, &kp.key_id, msg, None, true).unwrap();
-            assert_eq!(report.attestation_tier, tier);
-            assert!(report.signature_verified);
-            assert!(report.attestation_blob_sha256.is_some());
+            // Valid 32-byte blob WITHOUT a configured HardwareAttestationVerifier must still fail closed!
+            let mut resp_unverified = resp_none;
+            resp_unverified.attestation_blob_b64 = Some(encode_b64(&[0x42u8; 32]));
+            assert!(matches!(
+                validate_external_signer_response(&resp_unverified, &kp.key_id, msg, None, true),
+                Err(PresignError::AttestationPolicyViolation(_))
+            ));
+            assert!(matches!(
+                validate_external_signer_response(&resp_unverified, &kp.key_id, msg, None, false),
+                Err(PresignError::AttestationPolicyViolation(_))
+            ));
         }
+    }
+
+    #[test]
+    fn hw_attestation_verifier_authenticates_bound_blob_and_rejects_mismatched_key() {
+        struct BindingHashVerifier;
+
+        impl BindingHashVerifier {
+            fn expected_blob(
+                tier: AttestationTier,
+                key_id: &str,
+                public_key: &[u8; 32],
+            ) -> [u8; 32] {
+                let mut input = Vec::new();
+                input.extend_from_slice(tier.as_str().as_bytes());
+                input.push(b':');
+                input.extend_from_slice(key_id.as_bytes());
+                input.push(b':');
+                input.extend_from_slice(public_key);
+                sha256_bytes(&input)
+            }
+        }
+
+        impl HardwareAttestationVerifier for BindingHashVerifier {
+            fn verify_attestation(
+                &self,
+                tier: AttestationTier,
+                key_id: &str,
+                public_key: &[u8; 32],
+                attestation_blob: &[u8],
+            ) -> Result<(), PresignError> {
+                if attestation_blob.len() != 32 {
+                    return Err(PresignError::AttestationPolicyViolation(
+                        "unexpected attestation blob length".to_string(),
+                    ));
+                }
+                let expected = Self::expected_blob(tier, key_id, public_key);
+                let actual: [u8; 32] = attestation_blob.try_into().expect("checked 32 bytes");
+                if !ct_eq_32(&expected, &actual) {
+                    return Err(PresignError::AttestationPolicyViolation(
+                        "attestation blob does not bind tier, key_id, and public_key".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+        }
+
+        let verifier = BindingHashVerifier;
+        let kp = generate_keypair("hw-verified-key-1").unwrap();
+        let other_kp = generate_keypair("hw-verified-key-1").unwrap();
+        let msg = b"VEIL_PRESIGN_V1\n{\"test\":true}";
+        let sig = kp.signing_key.sign(msg);
+        let tier = AttestationTier::HwSecureEnclave;
+
+        let valid_blob =
+            BindingHashVerifier::expected_blob(tier, &kp.key_id, kp.verifying_key.as_bytes());
+        let valid_resp = ExternalSignerResponse {
+            schema: SIGNER_RES_SCHEMA_V1.to_string(),
+            algorithm: "ed25519".to_string(),
+            key_id: kp.key_id.clone(),
+            public_key_hex: encode_hex(kp.verifying_key.as_bytes()),
+            signature_hex: encode_hex(&sig.to_bytes()),
+            attestation_tier: tier,
+            attestation_blob_b64: Some(encode_b64(&valid_blob)),
+        };
+
+        let report = validate_external_signer_response_with_verifier(
+            &valid_resp,
+            &kp.key_id,
+            msg,
+            None,
+            true,
+            Some(&verifier),
+        )
+        .unwrap();
+        assert_eq!(report.attestation_tier, tier);
+        assert!(report.signature_verified);
+        assert!(report.attestation_verified);
+        assert_eq!(
+            report.attestation_blob_sha256,
+            Some(encode_hex(&sha256_bytes(&valid_blob)))
+        );
+
+        // Blob bound to a different public key must be rejected fail-closed.
+        let wrong_key_blob =
+            BindingHashVerifier::expected_blob(tier, &kp.key_id, other_kp.verifying_key.as_bytes());
+        let mut mismatched_resp = valid_resp;
+        mismatched_resp.attestation_blob_b64 = Some(encode_b64(&wrong_key_blob));
+        assert!(matches!(
+            validate_external_signer_response_with_verifier(
+                &mismatched_resp,
+                &kp.key_id,
+                msg,
+                None,
+                true,
+                Some(&verifier),
+            ),
+            Err(PresignError::AttestationPolicyViolation(_))
+        ));
     }
 
     #[test]
