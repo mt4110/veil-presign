@@ -10,9 +10,9 @@ use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-#[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -420,6 +420,45 @@ fn remaining_budget(deadline: Instant, timeout_ms: u64) -> Result<Duration, Pres
     }
 }
 
+const MAX_INFLIGHT_COMMAND_SIGNERS: usize = 4;
+static INFLIGHT_COMMAND_SIGNERS: AtomicUsize = AtomicUsize::new(0);
+
+struct InflightSlotGuard {
+    counter: &'static AtomicUsize,
+}
+
+impl InflightSlotGuard {
+    fn try_acquire(
+        counter: &'static AtomicUsize,
+        limit: usize,
+        label: &'static str,
+    ) -> Result<Self, PresignError> {
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return Err(PresignError::ExternalSigner(format!(
+                    "too many stalled {label} workers in flight; refusing to leak threads/descriptors"
+                )));
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(Self { counter }),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for InflightSlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Release);
+    }
+}
+
 fn invoke_command_signer(
     program: &PathBuf,
     args: &[String],
@@ -427,6 +466,11 @@ fn invoke_command_signer(
     timeout_ms: u64,
 ) -> Result<ExternalSignerResponse, PresignError> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let io_slot = Arc::new(InflightSlotGuard::try_acquire(
+        &INFLIGHT_COMMAND_SIGNERS,
+        MAX_INFLIGHT_COMMAND_SIGNERS,
+        "command signer I/O",
+    )?);
 
     let mut child = Command::new(program)
         .args(args)
@@ -453,7 +497,9 @@ fn invoke_command_signer(
 
     let (stdin_tx, stdin_rx) = mpsc::channel();
     let req_owned = request_json.to_vec();
+    let stdin_slot = Arc::clone(&io_slot);
     thread::spawn(move || {
+        let _slot = stdin_slot;
         let res = stdin
             .write_all(&req_owned)
             .and_then(|()| stdin.write_all(b"\n"))
@@ -463,13 +509,17 @@ fn invoke_command_signer(
     });
 
     let (stdout_tx, stdout_rx) = mpsc::channel();
+    let stdout_slot = Arc::clone(&io_slot);
     thread::spawn(move || {
+        let _slot = stdout_slot;
         let res = read_bounded(stdout, MAX_SIGNER_RESPONSE_BYTES);
         let _ = stdout_tx.send(res);
     });
 
     let (stderr_tx, stderr_rx) = mpsc::channel();
+    let stderr_slot = Arc::clone(&io_slot);
     thread::spawn(move || {
+        let _slot = stderr_slot;
         let mut captured = Vec::new();
         let mut buf = [0u8; 1024];
         let mut reader = stderr;
@@ -488,6 +538,8 @@ fn invoke_command_signer(
         }
         let _ = stderr_tx.send(String::from_utf8_lossy(&captured).trim().to_string());
     });
+    // Slot stays held until all three I/O workers finish and drop their pipe descriptors.
+    drop(io_slot);
 
     let status = loop {
         match child.try_wait()? {
@@ -568,42 +620,6 @@ const MAX_INFLIGHT_UNIX_CONNECTS: usize = 4;
 static INFLIGHT_UNIX_CONNECTS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(unix)]
-struct ConnectSlotGuard {
-    counter: &'static AtomicUsize,
-}
-
-#[cfg(unix)]
-impl ConnectSlotGuard {
-    fn try_acquire(counter: &'static AtomicUsize, limit: usize) -> Result<Self, PresignError> {
-        let mut current = counter.load(Ordering::Acquire);
-        loop {
-            if current >= limit {
-                return Err(PresignError::ExternalSigner(
-                    "too many stalled unix socket connect attempts in flight; refusing to leak threads/descriptors"
-                        .to_string(),
-                ));
-            }
-            match counter.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(Self { counter }),
-                Err(actual) => current = actual,
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ConnectSlotGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::Release);
-    }
-}
-
-#[cfg(unix)]
 fn invoke_unix_socket_signer(
     path: &PathBuf,
     request_json: &[u8],
@@ -635,8 +651,11 @@ fn invoke_unix_socket_signer(
         )));
     }
 
-    let slot_guard =
-        ConnectSlotGuard::try_acquire(&INFLIGHT_UNIX_CONNECTS, MAX_INFLIGHT_UNIX_CONNECTS)?;
+    let slot_guard = InflightSlotGuard::try_acquire(
+        &INFLIGHT_UNIX_CONNECTS,
+        MAX_INFLIGHT_UNIX_CONNECTS,
+        "unix socket connect",
+    )?;
     let (conn_tx, conn_rx) = mpsc::channel();
     let path_owned = path.clone();
     thread::spawn(move || {
@@ -1257,7 +1276,12 @@ mod tests {
         let mut guards = Vec::new();
         for _ in 0..MAX_INFLIGHT_UNIX_CONNECTS {
             guards.push(
-                ConnectSlotGuard::try_acquire(&TEST_INFLIGHT, MAX_INFLIGHT_UNIX_CONNECTS).unwrap(),
+                InflightSlotGuard::try_acquire(
+                    &TEST_INFLIGHT,
+                    MAX_INFLIGHT_UNIX_CONNECTS,
+                    "unix socket connect",
+                )
+                .unwrap(),
             );
         }
         assert_eq!(
@@ -1267,7 +1291,11 @@ mod tests {
 
         // Exceeding MAX_INFLIGHT_UNIX_CONNECTS must fail closed.
         assert!(matches!(
-            ConnectSlotGuard::try_acquire(&TEST_INFLIGHT, MAX_INFLIGHT_UNIX_CONNECTS),
+            InflightSlotGuard::try_acquire(
+                &TEST_INFLIGHT,
+                MAX_INFLIGHT_UNIX_CONNECTS,
+                "unix socket connect"
+            ),
             Err(PresignError::ExternalSigner(_))
         ));
 
@@ -1277,11 +1305,63 @@ mod tests {
             TEST_INFLIGHT.load(Ordering::Acquire),
             MAX_INFLIGHT_UNIX_CONNECTS - 1
         );
-        let reacquired =
-            ConnectSlotGuard::try_acquire(&TEST_INFLIGHT, MAX_INFLIGHT_UNIX_CONNECTS).unwrap();
+        let reacquired = InflightSlotGuard::try_acquire(
+            &TEST_INFLIGHT,
+            MAX_INFLIGHT_UNIX_CONNECTS,
+            "unix socket connect",
+        )
+        .unwrap();
         drop(reacquired);
         drop(guards);
         assert_eq!(TEST_INFLIGHT.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn command_io_slot_guard_bounds_inflight_and_releases_when_all_workers_finish() {
+        static TEST_CMD_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+        let mut slots = Vec::new();
+        for _ in 0..MAX_INFLIGHT_COMMAND_SIGNERS {
+            let slot = Arc::new(
+                InflightSlotGuard::try_acquire(
+                    &TEST_CMD_INFLIGHT,
+                    MAX_INFLIGHT_COMMAND_SIGNERS,
+                    "command signer I/O",
+                )
+                .unwrap(),
+            );
+            let w1 = Arc::clone(&slot);
+            let w2 = Arc::clone(&slot);
+            drop(slot);
+            slots.push((w1, w2));
+        }
+        assert_eq!(
+            TEST_CMD_INFLIGHT.load(Ordering::Acquire),
+            MAX_INFLIGHT_COMMAND_SIGNERS
+        );
+        assert!(matches!(
+            InflightSlotGuard::try_acquire(
+                &TEST_CMD_INFLIGHT,
+                MAX_INFLIGHT_COMMAND_SIGNERS,
+                "command signer I/O"
+            ),
+            Err(PresignError::ExternalSigner(_))
+        ));
+
+        // Dropping only one worker keeps the slot held until the last worker exits.
+        let (w1, w2) = slots.pop().unwrap();
+        drop(w1);
+        assert_eq!(
+            TEST_CMD_INFLIGHT.load(Ordering::Acquire),
+            MAX_INFLIGHT_COMMAND_SIGNERS
+        );
+        drop(w2);
+        assert_eq!(
+            TEST_CMD_INFLIGHT.load(Ordering::Acquire),
+            MAX_INFLIGHT_COMMAND_SIGNERS - 1
+        );
+        drop(slots);
+        assert_eq!(TEST_CMD_INFLIGHT.load(Ordering::Acquire), 0);
     }
 
     #[cfg(unix)]
