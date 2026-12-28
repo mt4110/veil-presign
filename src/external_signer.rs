@@ -1,0 +1,953 @@
+use crate::canonical::{
+    canonical_signing_bytes, ct_eq_32, decode_hex_fixed, encode_hex, sha256_bytes, validate_key_id,
+    DOMAIN_PREFIX,
+};
+use crate::sign::{build_presign_payload, SignRequest};
+use crate::types::{PreSignEnvelope, PresignError, TrustedKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::io::{ErrorKind, Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const SIGNER_REQ_SCHEMA_V1: &str = "veil-signer-req-v1";
+pub const SIGNER_RES_SCHEMA_V1: &str = "veil-signer-res-v1";
+pub const SIGNER_ATTESTATION_REPORT_SCHEMA_V1: &str = "veil-signer-attestation-report-v1";
+pub const SIGNER_DOMAIN_V1: &str = "VEIL_PRESIGN_V1";
+pub const MAX_SIGNER_RESPONSE_BYTES: usize = 64 * 1024;
+pub const DEFAULT_SIGNER_TIMEOUT_MS: u64 = 5000;
+pub const MIN_SIGNER_TIMEOUT_MS: u64 = 100;
+pub const MAX_SIGNER_TIMEOUT_MS: u64 = 60_000;
+pub const MIN_HW_ATTESTATION_BLOB_BYTES: usize = 32;
+
+const SIGNER_ALGORITHM_ED25519: &str = "ed25519";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttestationTier {
+    SwEd25519,
+    HwSecureEnclave,
+    HwTpm2,
+    HwFido2,
+}
+
+impl AttestationTier {
+    pub const fn is_hardware(self) -> bool {
+        matches!(self, Self::HwSecureEnclave | Self::HwTpm2 | Self::HwFido2)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SwEd25519 => "sw_ed25519",
+            Self::HwSecureEnclave => "hw_secure_enclave",
+            Self::HwTpm2 => "hw_tpm2",
+            Self::HwFido2 => "hw_fido2",
+        }
+    }
+}
+
+impl fmt::Display for AttestationTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalSignerRequest {
+    pub schema: String,
+    pub key_id: String,
+    pub domain: String,
+    pub payload_sha256: String,
+    pub canonical_message_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalSignerResponse {
+    pub schema: String,
+    pub algorithm: String,
+    pub key_id: String,
+    pub public_key_hex: String,
+    pub signature_hex: String,
+    pub attestation_tier: AttestationTier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation_blob_b64: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalSignerAttestationReport {
+    pub schema: String,
+    pub key_id: String,
+    pub public_key_hex: String,
+    pub attestation_tier: AttestationTier,
+    pub attestation_blob_sha256: Option<String>,
+    pub expected_public_key_matched: Option<bool>,
+    pub signature_verified: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalSignerTransport {
+    Command { program: PathBuf, args: Vec<String> },
+    UnixSocket { path: PathBuf },
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternalSignOptions {
+    pub transport: ExternalSignerTransport,
+    pub expected_public_key: Option<TrustedKey>,
+    pub require_hw_attestation: bool,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalSignOutcome {
+    pub envelope: PreSignEnvelope,
+    pub attestation_report: ExternalSignerAttestationReport,
+}
+
+#[inline]
+fn decode_b64_char(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Strict RFC 4648 standard base64 decoder.
+/// Rejects invalid alphabet characters, whitespace, wrong lengths, misplaced padding,
+/// and non-canonical trailing bits.
+pub fn decode_base64_strict(input: &str) -> Result<Vec<u8>, PresignError> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() % 4 != 0 {
+        return Err(PresignError::InvalidField(
+            "invalid base64: length must be a multiple of 4".to_string(),
+        ));
+    }
+
+    let total_chunks = bytes.len() / 4;
+    let mut out = Vec::with_capacity((total_chunks * 3).min(MAX_SIGNER_RESPONSE_BYTES));
+
+    for (chunk_idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = chunk_idx + 1 == total_chunks;
+        if chunk[0] == b'=' || chunk[1] == b'=' {
+            return Err(PresignError::InvalidField(
+                "invalid base64: unexpected padding in leading positions".to_string(),
+            ));
+        }
+
+        let v0 = decode_b64_char(chunk[0]).ok_or_else(|| {
+            PresignError::InvalidField("invalid base64: disallowed character".to_string())
+        })?;
+        let v1 = decode_b64_char(chunk[1]).ok_or_else(|| {
+            PresignError::InvalidField("invalid base64: disallowed character".to_string())
+        })?;
+
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err(PresignError::InvalidField(
+                    "invalid base64: malformed padding".to_string(),
+                ));
+            }
+            if (v1 & 0x0f) != 0 {
+                return Err(PresignError::InvalidField(
+                    "invalid base64: non-canonical trailing bits".to_string(),
+                ));
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+        } else if chunk[3] == b'=' {
+            if !is_last {
+                return Err(PresignError::InvalidField(
+                    "invalid base64: padding before final quantum".to_string(),
+                ));
+            }
+            let v2 = decode_b64_char(chunk[2]).ok_or_else(|| {
+                PresignError::InvalidField("invalid base64: disallowed character".to_string())
+            })?;
+            if (v2 & 0x03) != 0 {
+                return Err(PresignError::InvalidField(
+                    "invalid base64: non-canonical trailing bits".to_string(),
+                ));
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+        } else {
+            let v2 = decode_b64_char(chunk[2]).ok_or_else(|| {
+                PresignError::InvalidField("invalid base64: disallowed character".to_string())
+            })?;
+            let v3 = decode_b64_char(chunk[3]).ok_or_else(|| {
+                PresignError::InvalidField("invalid base64: disallowed character".to_string())
+            })?;
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+            out.push((v2 << 6) | v3);
+        }
+    }
+
+    Ok(out)
+}
+
+#[inline]
+fn decode_hex_nibble_lower(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_variable(input: &str, field: &'static str) -> Result<Vec<u8>, PresignError> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() % 2 != 0 {
+        return Err(PresignError::InvalidHex {
+            field,
+            reason: "unexpected hex length",
+        });
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = decode_hex_nibble_lower(pair[0]).ok_or(PresignError::InvalidHex {
+            field,
+            reason: "non-lowercase-hex character",
+        })?;
+        let lo = decode_hex_nibble_lower(pair[1]).ok_or(PresignError::InvalidHex {
+            field,
+            reason: "non-lowercase-hex character",
+        })?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+pub fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> Result<Vec<u8>, PresignError> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    return Err(PresignError::ExternalSigner(format!(
+                        "signer message exceeds maximum allowed size of {max_bytes} bytes"
+                    )));
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(PresignError::Io(e)),
+        }
+    }
+    Ok(out)
+}
+
+pub fn validate_signer_timeout_ms(timeout_ms: u64) -> Result<(), PresignError> {
+    if !(MIN_SIGNER_TIMEOUT_MS..=MAX_SIGNER_TIMEOUT_MS).contains(&timeout_ms) {
+        return Err(PresignError::InvalidField(format!(
+            "signer timeout_ms must be within {MIN_SIGNER_TIMEOUT_MS}..={MAX_SIGNER_TIMEOUT_MS}, got {timeout_ms}"
+        )));
+    }
+    Ok(())
+}
+
+/// Fail-closed validation of an `ExternalSignerResponse` against the canonical signing bytes,
+/// expected `key_id`, optional pinned `TrustedKey`, and hardware attestation policy.
+pub fn validate_external_signer_response(
+    response: &ExternalSignerResponse,
+    expected_key_id: &str,
+    canonical_msg: &[u8],
+    expected_public_key: Option<&TrustedKey>,
+    require_hw_attestation: bool,
+) -> Result<ExternalSignerAttestationReport, PresignError> {
+    if response.schema != SIGNER_RES_SCHEMA_V1 {
+        return Err(PresignError::ExternalSigner(format!(
+            "unsupported signer response schema: expected {SIGNER_RES_SCHEMA_V1}, got {}",
+            response.schema
+        )));
+    }
+    if response.algorithm != SIGNER_ALGORITHM_ED25519 {
+        return Err(PresignError::ExternalSigner(format!(
+            "unsupported signer algorithm: expected {SIGNER_ALGORITHM_ED25519}, got {}",
+            response.algorithm
+        )));
+    }
+    validate_key_id(&response.key_id)?;
+    if response.key_id != expected_key_id {
+        return Err(PresignError::ExternalSigner(format!(
+            "signer response key_id mismatch: expected {expected_key_id}, got {}",
+            response.key_id
+        )));
+    }
+
+    let pub_bytes = decode_hex_fixed::<32>(&response.public_key_hex, "public_key_hex")?;
+    let verifying_key = VerifyingKey::from_bytes(&pub_bytes)
+        .map_err(|e| PresignError::InvalidKey(format!("invalid Ed25519 verifying key: {e}")))?;
+
+    let expected_public_key_matched = if let Some(expected) = expected_public_key {
+        if expected.key_id != expected_key_id {
+            return Err(PresignError::UntrustedSigner(format!(
+                "expected public key key_id {} does not match requested key_id {}",
+                expected.key_id, expected_key_id
+            )));
+        }
+        if !ct_eq_32(verifying_key.as_bytes(), expected.verifying_key.as_bytes()) {
+            return Err(PresignError::InvalidKey(
+                "external signer public_key_hex does not match expected_public_key".to_string(),
+            ));
+        }
+        Some(true)
+    } else {
+        None
+    };
+
+    let sig_bytes = decode_hex_fixed::<64>(&response.signature_hex, "signature_hex")?;
+    let signature = Signature::from_bytes(&sig_bytes);
+    verifying_key
+        .verify_strict(canonical_msg, &signature)
+        .map_err(|_| PresignError::SignatureInvalid)?;
+
+    let attestation_blob_sha256 = if response.attestation_tier.is_hardware() {
+        let b64 = response.attestation_blob_b64.as_deref().ok_or_else(|| {
+            PresignError::AttestationPolicyViolation(format!(
+                "hardware attestation tier {} requires attestation_blob_b64",
+                response.attestation_tier
+            ))
+        })?;
+        let decoded = decode_base64_strict(b64).map_err(|e| {
+            PresignError::AttestationPolicyViolation(format!(
+                "invalid hardware attestation_blob_b64: {e}"
+            ))
+        })?;
+        if decoded.len() < MIN_HW_ATTESTATION_BLOB_BYTES {
+            return Err(PresignError::AttestationPolicyViolation(format!(
+                "hardware attestation_blob_b64 decoded length {} is below minimum {MIN_HW_ATTESTATION_BLOB_BYTES} bytes",
+                decoded.len()
+            )));
+        }
+        Some(encode_hex(&sha256_bytes(&decoded)))
+    } else {
+        if response.attestation_blob_b64.is_some() {
+            return Err(PresignError::AttestationPolicyViolation(
+                "software attestation tier sw_ed25519 must not include attestation_blob_b64"
+                    .to_string(),
+            ));
+        }
+        if require_hw_attestation {
+            return Err(PresignError::AttestationPolicyViolation(
+                "hardware attestation required, but signer reported sw_ed25519".to_string(),
+            ));
+        }
+        None
+    };
+
+    Ok(ExternalSignerAttestationReport {
+        schema: SIGNER_ATTESTATION_REPORT_SCHEMA_V1.to_string(),
+        key_id: response.key_id.clone(),
+        public_key_hex: response.public_key_hex.clone(),
+        attestation_tier: response.attestation_tier,
+        attestation_blob_sha256,
+        expected_public_key_matched,
+        signature_verified: true,
+    })
+}
+
+fn invoke_command_signer(
+    program: &PathBuf,
+    args: &[String],
+    request_json: &[u8],
+    timeout_ms: u64,
+) -> Result<ExternalSignerResponse, PresignError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            PresignError::ExternalSigner(format!(
+                "failed to spawn external signer {}: {e}",
+                program.display()
+            ))
+        })?;
+
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        PresignError::ExternalSigner("failed to capture signer stdin".to_string())
+    })?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        PresignError::ExternalSigner("failed to capture signer stdout".to_string())
+    })?;
+    let stderr = child.stderr.take().ok_or_else(|| {
+        PresignError::ExternalSigner("failed to capture signer stderr".to_string())
+    })?;
+
+    let stdout_handle = thread::spawn(move || read_bounded(stdout, MAX_SIGNER_RESPONSE_BYTES));
+    let stderr_handle = thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 1024];
+        let mut reader = stderr;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if captured.len() < 4096 {
+                        let take = (4096 - captured.len()).min(n);
+                        captured.extend_from_slice(&buf[..take]);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&captured).trim().to_string()
+    });
+
+    let write_res = stdin
+        .write_all(request_json)
+        .and_then(|()| stdin.write_all(b"\n"))
+        .and_then(|()| stdin.flush());
+    drop(stdin);
+    if let Err(e) = write_res {
+        if e.kind() != ErrorKind::BrokenPipe {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(PresignError::ExternalSigner(format!(
+                "failed writing request to signer stdin: {e}"
+            )));
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(PresignError::ExternalSignerTimeout { timeout_ms });
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle.join().map_err(|_| {
+        PresignError::ExternalSigner("signer stdout reader thread panicked".into())
+    })??;
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+
+    if !status.success() {
+        let detail = if stderr_text.is_empty() {
+            format!("external signer exited with status {status}")
+        } else {
+            format!("external signer exited with status {status}: {stderr_text}")
+        };
+        return Err(PresignError::ExternalSigner(detail));
+    }
+
+    let response: ExternalSignerResponse = serde_json::from_slice(&stdout_bytes)?;
+    Ok(response)
+}
+
+#[cfg(unix)]
+fn invoke_unix_socket_signer(
+    path: &PathBuf,
+    request_json: &[u8],
+    timeout_ms: u64,
+) -> Result<ExternalSignerResponse, PresignError> {
+    use std::fs;
+    use std::net::Shutdown;
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixStream;
+
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        PresignError::UnsafeTarget(format!(
+            "cannot inspect signer socket {}: {e}",
+            path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(PresignError::UnsafeTarget(format!(
+            "signer socket must not be a symlink: {}",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_socket() {
+        return Err(PresignError::UnsafeTarget(format!(
+            "signer socket path is not a Unix domain socket: {}",
+            path.display()
+        )));
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut stream = UnixStream::connect(path)?;
+    let initial_timeout = Duration::from_millis(timeout_ms);
+    stream.set_write_timeout(Some(initial_timeout))?;
+    stream.set_read_timeout(Some(initial_timeout))?;
+
+    let write_res = stream
+        .write_all(request_json)
+        .and_then(|()| stream.write_all(b"\n"))
+        .and_then(|()| stream.flush());
+    if let Err(e) = write_res {
+        if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+            return Err(PresignError::ExternalSignerTimeout { timeout_ms });
+        }
+        return Err(PresignError::Io(e));
+    }
+    stream.shutdown(Shutdown::Write)?;
+
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(PresignError::ExternalSignerTimeout { timeout_ms });
+        };
+        if remaining.is_zero() {
+            return Err(PresignError::ExternalSignerTimeout { timeout_ms });
+        }
+        // Best-effort tighten the kernel read timeout to the remaining budget.
+        // On macOS/BSD, setsockopt(SO_RCVTIMEO) returns EINVAL once the peer has
+        // already closed the Unix socket even when unread response bytes remain buffered.
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len().saturating_add(n) > MAX_SIGNER_RESPONSE_BYTES {
+                    return Err(PresignError::ExternalSigner(format!(
+                        "signer response exceeds maximum allowed size of {MAX_SIGNER_RESPONSE_BYTES} bytes"
+                    )));
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err(PresignError::ExternalSignerTimeout { timeout_ms });
+            }
+            Err(e) => return Err(PresignError::Io(e)),
+        }
+    }
+
+    let response: ExternalSignerResponse = serde_json::from_slice(&out)?;
+    Ok(response)
+}
+
+#[cfg(not(unix))]
+fn invoke_unix_socket_signer(
+    _path: &PathBuf,
+    _request_json: &[u8],
+    _timeout_ms: u64,
+) -> Result<ExternalSignerResponse, PresignError> {
+    Err(PresignError::ExternalSigner(
+        "Unix domain socket signer transport is only supported on Unix".to_string(),
+    ))
+}
+
+/// Sign a `SignRequest` using an isolated external signer (command or Unix domain socket)
+/// and fail closed on any schema, key, signature, timeout, size, or attestation mismatch.
+pub fn sign_payload_external(
+    request: &SignRequest,
+    options: &ExternalSignOptions,
+) -> Result<ExternalSignOutcome, PresignError> {
+    validate_signer_timeout_ms(options.timeout_ms)?;
+    let payload = build_presign_payload(request)?;
+    let canonical_msg = canonical_signing_bytes(&payload)?;
+
+    let signer_req = ExternalSignerRequest {
+        schema: SIGNER_REQ_SCHEMA_V1.to_string(),
+        key_id: payload.signer_key_id.clone(),
+        domain: SIGNER_DOMAIN_V1.to_string(),
+        payload_sha256: encode_hex(&sha256_bytes(&canonical_msg)),
+        canonical_message_hex: encode_hex(&canonical_msg),
+    };
+    let request_json = serde_json::to_vec(&signer_req)?;
+
+    let response = match &options.transport {
+        ExternalSignerTransport::Command { program, args } => {
+            invoke_command_signer(program, args, &request_json, options.timeout_ms)?
+        }
+        ExternalSignerTransport::UnixSocket { path } => {
+            invoke_unix_socket_signer(path, &request_json, options.timeout_ms)?
+        }
+    };
+
+    let attestation_report = validate_external_signer_response(
+        &response,
+        &payload.signer_key_id,
+        &canonical_msg,
+        options.expected_public_key.as_ref(),
+        options.require_hw_attestation,
+    )?;
+
+    let envelope = PreSignEnvelope {
+        schema_version: payload.schema_version,
+        subject_kind: payload.subject_kind,
+        subject_sha256: payload.subject_sha256,
+        target_layers: payload.target_layers,
+        host_binding: payload.host_binding,
+        monotonic_epoch: payload.monotonic_epoch,
+        issued_at_unix: payload.issued_at_unix,
+        expires_at_unix: payload.expires_at_unix,
+        signer_key_id: payload.signer_key_id,
+        cosign_bundle_sha256: payload.cosign_bundle_sha256,
+        signature_hex: response.signature_hex,
+    };
+
+    Ok(ExternalSignOutcome {
+        envelope,
+        attestation_report,
+    })
+}
+
+/// Software reference external signer handler for `veil-presign signer-stdio`.
+/// Validates the incoming `ExternalSignerRequest` strictly before signing with `signing_key`.
+pub fn handle_stdio_signer_request(
+    raw_req: &[u8],
+    key_id: &str,
+    signing_key: &SigningKey,
+) -> Result<ExternalSignerResponse, PresignError> {
+    if raw_req.len() > MAX_SIGNER_RESPONSE_BYTES {
+        return Err(PresignError::ExternalSigner(format!(
+            "signer request exceeds maximum allowed size of {MAX_SIGNER_RESPONSE_BYTES} bytes"
+        )));
+    }
+    validate_key_id(key_id)?;
+
+    let req: ExternalSignerRequest = serde_json::from_slice(raw_req)?;
+    if req.schema != SIGNER_REQ_SCHEMA_V1 {
+        return Err(PresignError::ExternalSigner(format!(
+            "unsupported signer request schema: expected {SIGNER_REQ_SCHEMA_V1}, got {}",
+            req.schema
+        )));
+    }
+    if req.domain != SIGNER_DOMAIN_V1 {
+        return Err(PresignError::ExternalSigner(format!(
+            "unsupported signer request domain: expected {SIGNER_DOMAIN_V1}, got {}",
+            req.domain
+        )));
+    }
+    validate_key_id(&req.key_id)?;
+    if req.key_id != key_id {
+        return Err(PresignError::ExternalSigner(format!(
+            "signer request key_id mismatch: expected {key_id}, got {}",
+            req.key_id
+        )));
+    }
+
+    let canonical_message =
+        decode_hex_variable(&req.canonical_message_hex, "canonical_message_hex")?;
+    if !canonical_message.starts_with(DOMAIN_PREFIX) {
+        return Err(PresignError::ExternalSigner(
+            "canonical_message does not start with VEIL_PRESIGN_V1 domain prefix".to_string(),
+        ));
+    }
+
+    let expected_sha256 = decode_hex_fixed::<32>(&req.payload_sha256, "payload_sha256")?;
+    let actual_sha256 = sha256_bytes(&canonical_message);
+    if !ct_eq_32(&expected_sha256, &actual_sha256) {
+        return Err(PresignError::ExternalSigner(
+            "payload_sha256 does not match canonical_message_hex".to_string(),
+        ));
+    }
+
+    let signature = signing_key.sign(&canonical_message);
+    Ok(ExternalSignerResponse {
+        schema: SIGNER_RES_SCHEMA_V1.to_string(),
+        algorithm: SIGNER_ALGORITHM_ED25519.to_string(),
+        key_id: key_id.to_string(),
+        public_key_hex: encode_hex(signing_key.verifying_key().as_bytes()),
+        signature_hex: encode_hex(&signature.to_bytes()),
+        attestation_tier: AttestationTier::SwEd25519,
+        attestation_blob_b64: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sign::generate_keypair;
+
+    const B64_ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    fn encode_b64(input: &[u8]) -> String {
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+            out.push(B64_ALPHABET[(b0 >> 2) as usize] as char);
+            out.push(B64_ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(B64_ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(B64_ALPHABET[(b2 & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn base64_strict_roundtrip_and_rejects_malformed() {
+        assert_eq!(decode_base64_strict("").unwrap(), b"");
+        for len in 1..=64 {
+            let data: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let encoded = encode_b64(&data);
+            assert_eq!(decode_base64_strict(&encoded).unwrap(), data);
+        }
+
+        // Wrong length
+        assert!(decode_base64_strict("abc").is_err());
+        // Invalid alphabet / URL-safe / whitespace
+        assert!(decode_base64_strict("ab-c").is_err());
+        assert!(decode_base64_strict("ab_c").is_err());
+        assert!(decode_base64_strict("ab c").is_err());
+        // Misplaced padding
+        assert!(decode_base64_strict("====").is_err());
+        assert!(decode_base64_strict("A===").is_err());
+        assert!(decode_base64_strict("AA=A").is_err());
+        assert!(decode_base64_strict("AA==AAAA").is_err());
+        // Non-canonical trailing bits:
+        // "AB==" has v1=1 (low 4 bits non-zero)
+        assert!(decode_base64_strict("AB==").is_err());
+        // "AAB=" has v2=1 (low 2 bits non-zero)
+        assert!(decode_base64_strict("AAB=").is_err());
+    }
+
+    #[test]
+    fn nc_c1_1_forged_hardware_attestation_rejected() {
+        let kp = generate_keypair("hw-key-1").unwrap();
+        let msg = b"VEIL_PRESIGN_V1\n{\"test\":true}";
+        let sig = kp.signing_key.sign(msg);
+        let pub_hex = encode_hex(kp.verifying_key.as_bytes());
+        let sig_hex = encode_hex(&sig.to_bytes());
+
+        for tier in [
+            AttestationTier::HwSecureEnclave,
+            AttestationTier::HwTpm2,
+            AttestationTier::HwFido2,
+        ] {
+            assert!(tier.is_hardware());
+
+            // Missing blob
+            let resp_none = ExternalSignerResponse {
+                schema: SIGNER_RES_SCHEMA_V1.to_string(),
+                algorithm: "ed25519".to_string(),
+                key_id: kp.key_id.clone(),
+                public_key_hex: pub_hex.clone(),
+                signature_hex: sig_hex.clone(),
+                attestation_tier: tier,
+                attestation_blob_b64: None,
+            };
+            assert!(matches!(
+                validate_external_signer_response(&resp_none, &kp.key_id, msg, None, true),
+                Err(PresignError::AttestationPolicyViolation(_))
+            ));
+
+            // Empty blob
+            let mut resp_empty = resp_none.clone();
+            resp_empty.attestation_blob_b64 = Some(String::new());
+            assert!(matches!(
+                validate_external_signer_response(&resp_empty, &kp.key_id, msg, None, true),
+                Err(PresignError::AttestationPolicyViolation(_))
+            ));
+
+            // Invalid base64
+            let mut resp_bad_b64 = resp_none.clone();
+            resp_bad_b64.attestation_blob_b64 = Some("not-valid-base64!!!".to_string());
+            assert!(matches!(
+                validate_external_signer_response(&resp_bad_b64, &kp.key_id, msg, None, true),
+                Err(PresignError::AttestationPolicyViolation(_))
+            ));
+
+            // Too-short blob (31 bytes < 32 minimum)
+            let mut resp_short = resp_none.clone();
+            resp_short.attestation_blob_b64 = Some(encode_b64(&[0x42u8; 31]));
+            assert!(matches!(
+                validate_external_signer_response(&resp_short, &kp.key_id, msg, None, true),
+                Err(PresignError::AttestationPolicyViolation(_))
+            ));
+
+            // Valid 32-byte blob succeeds
+            let mut resp_ok = resp_none;
+            resp_ok.attestation_blob_b64 = Some(encode_b64(&[0x42u8; 32]));
+            let report =
+                validate_external_signer_response(&resp_ok, &kp.key_id, msg, None, true).unwrap();
+            assert_eq!(report.attestation_tier, tier);
+            assert!(report.signature_verified);
+            assert!(report.attestation_blob_sha256.is_some());
+        }
+    }
+
+    #[test]
+    fn nc_c1_2_require_hw_attestation_rejects_sw_tier_and_sw_rejects_blob() {
+        let kp = generate_keypair("sw-key-1").unwrap();
+        let msg = b"VEIL_PRESIGN_V1\n{\"test\":true}";
+        let sig = kp.signing_key.sign(msg);
+        let resp = ExternalSignerResponse {
+            schema: SIGNER_RES_SCHEMA_V1.to_string(),
+            algorithm: "ed25519".to_string(),
+            key_id: kp.key_id.clone(),
+            public_key_hex: encode_hex(kp.verifying_key.as_bytes()),
+            signature_hex: encode_hex(&sig.to_bytes()),
+            attestation_tier: AttestationTier::SwEd25519,
+            attestation_blob_b64: None,
+        };
+
+        assert!(!AttestationTier::SwEd25519.is_hardware());
+        assert!(matches!(
+            validate_external_signer_response(&resp, &kp.key_id, msg, None, true),
+            Err(PresignError::AttestationPolicyViolation(_))
+        ));
+
+        // Software tier with bogus blob must be rejected even when require_hw_attestation = false.
+        let mut resp_bogus = resp;
+        resp_bogus.attestation_blob_b64 = Some(encode_b64(&[0x11u8; 32]));
+        assert!(matches!(
+            validate_external_signer_response(&resp_bogus, &kp.key_id, msg, None, false),
+            Err(PresignError::AttestationPolicyViolation(_))
+        ));
+    }
+
+    #[test]
+    fn nc_c1_3_bad_signature_or_mismatched_expected_public_key_rejected() {
+        let kp1 = generate_keypair("signer-1").unwrap();
+        let kp2 = generate_keypair("signer-1").unwrap();
+        let msg = b"VEIL_PRESIGN_V1\n{\"test\":true}";
+        let sig1 = kp1.signing_key.sign(msg);
+
+        let resp = ExternalSignerResponse {
+            schema: SIGNER_RES_SCHEMA_V1.to_string(),
+            algorithm: "ed25519".to_string(),
+            key_id: kp1.key_id.clone(),
+            public_key_hex: encode_hex(kp1.verifying_key.as_bytes()),
+            signature_hex: encode_hex(&sig1.to_bytes()),
+            attestation_tier: AttestationTier::SwEd25519,
+            attestation_blob_b64: None,
+        };
+
+        // Mismatched expected public key
+        let wrong_expected = TrustedKey {
+            key_id: kp2.key_id.clone(),
+            verifying_key: kp2.verifying_key,
+        };
+        assert!(matches!(
+            validate_external_signer_response(
+                &resp,
+                &kp1.key_id,
+                msg,
+                Some(&wrong_expected),
+                false
+            ),
+            Err(PresignError::InvalidKey(_))
+        ));
+
+        // Bad signature
+        let mut bad_sig_resp = resp;
+        bad_sig_resp.signature_hex = "00".repeat(64);
+        assert!(matches!(
+            validate_external_signer_response(&bad_sig_resp, &kp1.key_id, msg, None, false),
+            Err(PresignError::SignatureInvalid)
+        ));
+    }
+
+    #[test]
+    fn nc_c1_5_stdio_handler_rejects_tampered_sha256_and_wrong_domain() {
+        let kp = generate_keypair("stdio-key-1").unwrap();
+        let msg = b"VEIL_PRESIGN_V1\n{\"test\":1}";
+        let valid_req = ExternalSignerRequest {
+            schema: SIGNER_REQ_SCHEMA_V1.to_string(),
+            key_id: kp.key_id.clone(),
+            domain: SIGNER_DOMAIN_V1.to_string(),
+            payload_sha256: encode_hex(&sha256_bytes(msg)),
+            canonical_message_hex: encode_hex(msg),
+        };
+        let valid_raw = serde_json::to_vec(&valid_req).unwrap();
+        let res = handle_stdio_signer_request(&valid_raw, &kp.key_id, &kp.signing_key).unwrap();
+        assert_eq!(res.attestation_tier, AttestationTier::SwEd25519);
+        assert!(res.attestation_blob_b64.is_none());
+
+        // Tampered payload_sha256
+        let mut bad_hash_req = valid_req.clone();
+        bad_hash_req.payload_sha256 = "ff".repeat(32);
+        let bad_hash_raw = serde_json::to_vec(&bad_hash_req).unwrap();
+        assert!(matches!(
+            handle_stdio_signer_request(&bad_hash_raw, &kp.key_id, &kp.signing_key),
+            Err(PresignError::ExternalSigner(_))
+        ));
+
+        // Wrong domain prefix inside canonical_message_hex
+        let wrong_prefix_msg = b"WRONG_DOMAIN\n{\"test\":1}";
+        let wrong_prefix_req = ExternalSignerRequest {
+            schema: SIGNER_REQ_SCHEMA_V1.to_string(),
+            key_id: kp.key_id.clone(),
+            domain: SIGNER_DOMAIN_V1.to_string(),
+            payload_sha256: encode_hex(&sha256_bytes(wrong_prefix_msg)),
+            canonical_message_hex: encode_hex(wrong_prefix_msg),
+        };
+        let wrong_prefix_raw = serde_json::to_vec(&wrong_prefix_req).unwrap();
+        assert!(matches!(
+            handle_stdio_signer_request(&wrong_prefix_raw, &kp.key_id, &kp.signing_key),
+            Err(PresignError::ExternalSigner(_))
+        ));
+
+        // Wrong domain field
+        let mut bad_domain_req = valid_req;
+        bad_domain_req.domain = "OTHER_DOMAIN".to_string();
+        let bad_domain_raw = serde_json::to_vec(&bad_domain_req).unwrap();
+        assert!(matches!(
+            handle_stdio_signer_request(&bad_domain_raw, &kp.key_id, &kp.signing_key),
+            Err(PresignError::ExternalSigner(_))
+        ));
+    }
+
+    #[test]
+    fn nc_c1_6_unknown_json_field_and_oversized_payload_rejected() {
+        let kp = generate_keypair("strict-key-1").unwrap();
+        let msg = b"VEIL_PRESIGN_V1\n{\"test\":1}";
+        let raw_unknown_req = format!(
+            "{{\"schema\":\"{SIGNER_REQ_SCHEMA_V1}\",\"key_id\":\"strict-key-1\",\"domain\":\"{SIGNER_DOMAIN_V1}\",\"payload_sha256\":\"{}\",\"canonical_message_hex\":\"{}\",\"extra\":1}}",
+            encode_hex(&sha256_bytes(msg)),
+            encode_hex(msg),
+        );
+        assert!(matches!(
+            handle_stdio_signer_request(raw_unknown_req.as_bytes(), &kp.key_id, &kp.signing_key),
+            Err(PresignError::Json(_))
+        ));
+
+        // Unknown JSON field in ExternalSignerResponse
+        let raw_unknown_res = format!(
+            "{{\"schema\":\"{SIGNER_RES_SCHEMA_V1}\",\"algorithm\":\"ed25519\",\"key_id\":\"strict-key-1\",\"public_key_hex\":\"{}\",\"signature_hex\":\"{}\",\"attestation_tier\":\"sw_ed25519\",\"smuggled\":true}}",
+            "00".repeat(32),
+            "00".repeat(64),
+        );
+        assert!(serde_json::from_str::<ExternalSignerResponse>(&raw_unknown_res).is_err());
+
+        // Oversized read_bounded (> 64 KiB)
+        let oversized = vec![b'a'; MAX_SIGNER_RESPONSE_BYTES + 1];
+        assert!(matches!(
+            read_bounded(&oversized[..], MAX_SIGNER_RESPONSE_BYTES),
+            Err(PresignError::ExternalSigner(_))
+        ));
+    }
+}

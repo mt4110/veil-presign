@@ -149,10 +149,7 @@ pub fn load_public_key_file(path: &Path) -> Result<TrustedKey, PresignError> {
     })
 }
 
-pub fn sign_payload(
-    request: &SignRequest,
-    signing_key: &SigningKey,
-) -> Result<PreSignEnvelope, PresignError> {
+pub(crate) fn build_presign_payload(request: &SignRequest) -> Result<PreSignPayload, PresignError> {
     if request.monotonic_epoch == 0 {
         return Err(PresignError::InvalidField(
             "monotonic_epoch must be >= 1".to_string(),
@@ -171,18 +168,25 @@ pub fn sign_payload(
         .as_ref()
         .filter(|hb| !hb.is_empty())
         .cloned();
-    let payload = PreSignPayload {
+    Ok(PreSignPayload {
         schema_version: SCHEMA_VERSION_V1,
         subject_kind: request.subject_kind,
         subject_sha256: encode_hex(&request.subject_sha256),
-        target_layers: normalized_layers.clone(),
-        host_binding: host_binding.clone(),
+        target_layers: normalized_layers,
+        host_binding,
         monotonic_epoch: request.monotonic_epoch,
         issued_at_unix: request.issued_at_unix,
         expires_at_unix: request.expires_at_unix,
         signer_key_id: request.signer_key_id.clone(),
         cosign_bundle_sha256: request.cosign_bundle_sha256.map(|d| encode_hex(&d)),
-    };
+    })
+}
+
+pub fn sign_payload(
+    request: &SignRequest,
+    signing_key: &SigningKey,
+) -> Result<PreSignEnvelope, PresignError> {
+    let payload = build_presign_payload(request)?;
     let canonical_msg = canonical_signing_bytes(&payload)?;
     let signature = signing_key.sign(&canonical_msg);
 
