@@ -1,6 +1,6 @@
 [package]
 name = "veil-presign"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.82"
 description = "Fail-closed pure-Rust pre-execution and pre-load cryptographic admission gate (L1-L7 PreSignEnvelope v1)"
@@ -22,6 +22,7 @@ required-features = ["cli"]
 clap = { version = "4.5", features = ["derive"], optional = true }
 ed25519-dalek = { version = "3.0", default-features = false, features = ["zeroize"] }
 getrandom = "0.4"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "arithmetic"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.149"
 sha2 = "0.11"

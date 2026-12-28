@@ -1,3 +1,4 @@
 /target
+/tools/se-signer/target
 *.swp
 .DS_Store

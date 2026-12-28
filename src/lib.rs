@@ -5,6 +5,7 @@ pub mod audit_tree;
 pub mod canonical;
 pub mod exec_gate;
 pub mod external_signer;
+pub mod se_attestation;
 pub mod sign;
 pub mod types;
 pub mod verify;
@@ -32,6 +33,11 @@ pub use external_signer::{
     MAX_SIGNER_TIMEOUT_MS, MIN_HW_ATTESTATION_BLOB_BYTES, MIN_SIGNER_TIMEOUT_MS,
     SIGNER_ATTESTATION_REPORT_SCHEMA_V1, SIGNER_DOMAIN_V1, SIGNER_REQ_SCHEMA_V1,
     SIGNER_RES_SCHEMA_V1,
+};
+pub use se_attestation::{
+    load_se_public_key_file, se_attestation_binding_message, AppleSecureEnclaveVerifier,
+    PinnedSeKey, SeAttestationBlobV1, SePublicKeyFile, APPLE_SE_TOKEN_ID, SE_ATTESTATION_SCHEMA_V1,
+    SE_BINDING_DOMAIN_V1, SE_PUBLIC_KEY_SCHEMA_V1,
 };
 pub use sign::{
     generate_keypair, load_public_key_file, load_secret_key_file, save_public_key_file,

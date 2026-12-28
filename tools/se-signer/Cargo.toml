@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "veil-presign-se-signer"
+version = "0.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Apple Silicon Secure Enclave external signer adapter for veil-presign External Signer Protocol v1"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.149"
+veil-presign = { path = "../..", default-features = false }
