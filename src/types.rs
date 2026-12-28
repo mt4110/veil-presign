@@ -277,6 +277,12 @@ pub enum PresignError {
     SignatureInvalid,
     #[error("unsafe executable or target path: {0}")]
     UnsafeTarget(String),
+    #[error("external signer error: {0}")]
+    ExternalSigner(String),
+    #[error("external signer timed out after {timeout_ms} ms")]
+    ExternalSignerTimeout { timeout_ms: u64 },
+    #[error("attestation policy violation: {0}")]
+    AttestationPolicyViolation(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]

@@ -4,6 +4,7 @@
 pub mod audit_tree;
 pub mod canonical;
 pub mod exec_gate;
+pub mod external_signer;
 pub mod sign;
 pub mod types;
 pub mod verify;
@@ -20,6 +21,17 @@ pub use canonical::{
 };
 pub use exec_gate::{
     exec_verified_command, hash_file_pinned, ExecGateOutcome, ExecGateRequest, PinnedFileInfo,
+};
+pub use external_signer::{
+    decode_base64_strict, handle_stdio_signer_request, read_bounded, sign_payload_external,
+    sign_payload_external_with_verifier, validate_external_signer_response,
+    validate_external_signer_response_with_verifier, validate_signer_timeout_ms, AttestationTier,
+    ExternalSignOptions, ExternalSignOutcome, ExternalSignerAttestationReport,
+    ExternalSignerRequest, ExternalSignerResponse, ExternalSignerTransport,
+    HardwareAttestationVerifier, DEFAULT_SIGNER_TIMEOUT_MS, MAX_SIGNER_RESPONSE_BYTES,
+    MAX_SIGNER_TIMEOUT_MS, MIN_HW_ATTESTATION_BLOB_BYTES, MIN_SIGNER_TIMEOUT_MS,
+    SIGNER_ATTESTATION_REPORT_SCHEMA_V1, SIGNER_DOMAIN_V1, SIGNER_REQ_SCHEMA_V1,
+    SIGNER_RES_SCHEMA_V1,
 };
 pub use sign::{
     generate_keypair, load_public_key_file, load_secret_key_file, save_public_key_file,

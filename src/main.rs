@@ -3,14 +3,17 @@
 
 use clap::{Parser, Subcommand};
 use std::fs;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 use veil_presign::{
-    exec_verified_command, generate_keypair, hash_file_pinned, load_public_key_file,
-    load_secret_key_file, save_public_key_file, save_secret_key_file, sha256_file, sign_payload,
-    verify_envelope, verify_tree_manifest, DefenseLayer, ExecGateRequest, HostBinding, HostContext,
-    PreSignEnvelope, SignRequest, SubjectKind, VerifyOptions,
+    exec_verified_command, generate_keypair, handle_stdio_signer_request, hash_file_pinned,
+    load_public_key_file, load_secret_key_file, read_bounded, save_public_key_file,
+    save_secret_key_file, sha256_file, sign_payload, sign_payload_external, verify_envelope,
+    verify_tree_manifest, DefenseLayer, ExecGateRequest, ExternalSignOptions,
+    ExternalSignerTransport, HostBinding, HostContext, PreSignEnvelope, SignRequest, SubjectKind,
+    VerifyOptions, DEFAULT_SIGNER_TIMEOUT_MS, MAX_SIGNER_RESPONSE_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -49,7 +52,23 @@ enum Commands {
         #[arg(long, default_value_t = 86400)]
         ttl_secs: u64,
         #[arg(long)]
-        secret_key: PathBuf,
+        secret_key: Option<PathBuf>,
+        #[arg(long)]
+        signer_cmd: Option<PathBuf>,
+        #[arg(long, allow_hyphen_values = true)]
+        signer_arg: Vec<String>,
+        #[arg(long)]
+        signer_socket: Option<PathBuf>,
+        #[arg(long)]
+        key_id: Option<String>,
+        #[arg(long)]
+        expected_public_key: Option<PathBuf>,
+        #[arg(long)]
+        require_hw_attestation: bool,
+        #[arg(long, default_value_t = DEFAULT_SIGNER_TIMEOUT_MS)]
+        signer_timeout_ms: u64,
+        #[arg(long)]
+        attestation_out: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
         #[arg(long)]
@@ -62,6 +81,11 @@ enum Commands {
         workload_id: Option<String>,
         #[arg(long)]
         cosign_bundle: Option<PathBuf>,
+    },
+    /// Software reference external signer reading a single JSON request from stdin
+    SignerStdio {
+        #[arg(long)]
+        secret_key: PathBuf,
     },
     /// Verify a PreSignEnvelope v1 against a subject file (fail-closed)
     Verify {
@@ -152,6 +176,14 @@ fn run(cli: Cli) -> Result<i32, String> {
             epoch,
             ttl_secs,
             secret_key,
+            signer_cmd,
+            signer_arg,
+            signer_socket,
+            key_id,
+            expected_public_key,
+            require_hw_attestation,
+            signer_timeout_ms,
+            attestation_out,
             out,
             issued_at_unix,
             bind_host,
@@ -159,8 +191,19 @@ fn run(cli: Cli) -> Result<i32, String> {
             workload_id,
             cosign_bundle,
         } => {
-            let (key_id, signing_key) =
-                load_secret_key_file(&secret_key).map_err(|e| e.to_string())?;
+            let mode_count = usize::from(secret_key.is_some())
+                + usize::from(signer_cmd.is_some())
+                + usize::from(signer_socket.is_some());
+            if mode_count != 1 {
+                return Err(
+                    "exactly one of --secret-key, --signer-cmd, or --signer-socket must be specified"
+                        .to_string(),
+                );
+            }
+            if !signer_arg.is_empty() && signer_cmd.is_none() {
+                return Err("--signer-arg can only be used with --signer-cmd".to_string());
+            }
+
             let pinned = hash_file_pinned(&subject).map_err(|e| e.to_string())?;
             let issued = match issued_at_unix {
                 Some(ts) => ts,
@@ -191,21 +234,104 @@ fn run(cli: Cli) -> Result<i32, String> {
                 None => None,
             };
 
-            let envelope = sign_payload(
-                &SignRequest {
-                    subject_kind: kind,
-                    subject_sha256: pinned.sha256,
-                    target_layers: layers,
-                    host_binding,
-                    monotonic_epoch: epoch,
-                    issued_at_unix: issued,
-                    expires_at_unix: expires,
-                    signer_key_id: key_id,
-                    cosign_bundle_sha256,
-                },
-                &signing_key,
-            )
-            .map_err(|e| e.to_string())?;
+            let envelope = if let Some(secret_key_path) = secret_key {
+                if require_hw_attestation {
+                    return Err(
+                        "--require-hw-attestation cannot be satisfied with local --secret-key"
+                            .to_string(),
+                    );
+                }
+                if attestation_out.is_some() {
+                    return Err(
+                        "--attestation-out is only supported with --signer-cmd or --signer-socket"
+                            .to_string(),
+                    );
+                }
+                let (file_key_id, signing_key) =
+                    load_secret_key_file(&secret_key_path).map_err(|e| e.to_string())?;
+                if let Some(ref requested_id) = key_id {
+                    if requested_id != &file_key_id {
+                        return Err(format!(
+                            "--key-id {} does not match secret key file key_id {}",
+                            requested_id, file_key_id
+                        ));
+                    }
+                }
+                if let Some(ref expected_pub_path) = expected_public_key {
+                    let expected =
+                        load_public_key_file(expected_pub_path).map_err(|e| e.to_string())?;
+                    if expected.key_id != file_key_id
+                        || !veil_presign::ct_eq_32(
+                            signing_key.verifying_key().as_bytes(),
+                            expected.verifying_key.as_bytes(),
+                        )
+                    {
+                        return Err("--expected-public-key does not match --secret-key".to_string());
+                    }
+                }
+                sign_payload(
+                    &SignRequest {
+                        subject_kind: kind,
+                        subject_sha256: pinned.sha256,
+                        target_layers: layers,
+                        host_binding,
+                        monotonic_epoch: epoch,
+                        issued_at_unix: issued,
+                        expires_at_unix: expires,
+                        signer_key_id: file_key_id,
+                        cosign_bundle_sha256,
+                    },
+                    &signing_key,
+                )
+                .map_err(|e| e.to_string())?
+            } else {
+                let signer_key_id = key_id.ok_or_else(|| {
+                    "--key-id is required when using --signer-cmd or --signer-socket".to_string()
+                })?;
+                let expected_pk = match expected_public_key {
+                    Some(path) => Some(load_public_key_file(&path).map_err(|e| e.to_string())?),
+                    None => None,
+                };
+                let transport = if let Some(program) = signer_cmd {
+                    ExternalSignerTransport::Command {
+                        program,
+                        args: signer_arg,
+                    }
+                } else if let Some(path) = signer_socket {
+                    ExternalSignerTransport::UnixSocket { path }
+                } else {
+                    unreachable!("validated mode_count == 1")
+                };
+
+                let outcome = sign_payload_external(
+                    &SignRequest {
+                        subject_kind: kind,
+                        subject_sha256: pinned.sha256,
+                        target_layers: layers,
+                        host_binding,
+                        monotonic_epoch: epoch,
+                        issued_at_unix: issued,
+                        expires_at_unix: expires,
+                        signer_key_id,
+                        cosign_bundle_sha256,
+                    },
+                    &ExternalSignOptions {
+                        transport,
+                        expected_public_key: expected_pk,
+                        require_hw_attestation,
+                        timeout_ms: signer_timeout_ms,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+
+                if let Some(attestation_path) = attestation_out {
+                    let report_json = serde_json::to_string_pretty(&outcome.attestation_report)
+                        .map_err(|e| e.to_string())?;
+                    fs::write(&attestation_path, format!("{report_json}\n"))
+                        .map_err(|e| e.to_string())?;
+                }
+                outcome.envelope
+            };
 
             let serialized = serde_json::to_string_pretty(&envelope).map_err(|e| e.to_string())?;
             fs::write(&out, format!("{serialized}\n")).map_err(|e| e.to_string())?;
@@ -216,6 +342,22 @@ fn run(cli: Cli) -> Result<i32, String> {
                 epoch,
                 out.display()
             );
+            Ok(0)
+        }
+        Commands::SignerStdio { secret_key } => {
+            let (key_id, signing_key) =
+                load_secret_key_file(&secret_key).map_err(|e| e.to_string())?;
+            let raw_req = read_bounded(io::stdin().lock(), MAX_SIGNER_RESPONSE_BYTES)
+                .map_err(|e| e.to_string())?;
+            let response = handle_stdio_signer_request(&raw_req, &key_id, &signing_key)
+                .map_err(|e| e.to_string())?;
+            let serialized = serde_json::to_string(&response).map_err(|e| e.to_string())?;
+            let mut stdout = io::stdout().lock();
+            stdout
+                .write_all(serialized.as_bytes())
+                .and_then(|()| stdout.write_all(b"\n"))
+                .and_then(|()| stdout.flush())
+                .map_err(|e| e.to_string())?;
             Ok(0)
         }
         Commands::Verify {
