@@ -10,6 +10,8 @@ use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -560,6 +562,48 @@ fn invoke_command_signer(
 }
 
 #[cfg(unix)]
+const MAX_INFLIGHT_UNIX_CONNECTS: usize = 4;
+
+#[cfg(unix)]
+static INFLIGHT_UNIX_CONNECTS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(unix)]
+struct ConnectSlotGuard {
+    counter: &'static AtomicUsize,
+}
+
+#[cfg(unix)]
+impl ConnectSlotGuard {
+    fn try_acquire(counter: &'static AtomicUsize, limit: usize) -> Result<Self, PresignError> {
+        let mut current = counter.load(Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return Err(PresignError::ExternalSigner(
+                    "too many stalled unix socket connect attempts in flight; refusing to leak threads/descriptors"
+                        .to_string(),
+                ));
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(Self { counter }),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ConnectSlotGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[cfg(unix)]
 fn invoke_unix_socket_signer(
     path: &PathBuf,
     request_json: &[u8],
@@ -591,10 +635,18 @@ fn invoke_unix_socket_signer(
         )));
     }
 
+    let slot_guard =
+        ConnectSlotGuard::try_acquire(&INFLIGHT_UNIX_CONNECTS, MAX_INFLIGHT_UNIX_CONNECTS)?;
     let (conn_tx, conn_rx) = mpsc::channel();
     let path_owned = path.clone();
     thread::spawn(move || {
-        let _ = conn_tx.send(UnixStream::connect(&path_owned));
+        let _slot_guard = slot_guard;
+        let res = UnixStream::connect(&path_owned);
+        if let Err(send_err) = conn_tx.send(res) {
+            // Caller already timed out and dropped conn_rx; explicitly drop the connected
+            // UnixStream (if any) so the file descriptor is closed immediately.
+            drop(send_err.0);
+        }
     });
 
     let rem = remaining_budget(deadline, timeout_ms)?;
@@ -615,11 +667,35 @@ fn invoke_unix_socket_signer(
     stream.set_write_timeout(Some(rem))?;
     stream.set_read_timeout(Some(rem))?;
 
-    let write_res = stream
-        .write_all(request_json)
-        .and_then(|()| stream.write_all(b"\n"))
-        .and_then(|()| stream.flush());
-    if let Err(e) = write_res {
+    let mut payload = Vec::with_capacity(request_json.len() + 1);
+    payload.extend_from_slice(request_json);
+    payload.push(b'\n');
+
+    // Use nonblocking mode for the request write loop so a single large `write()` cannot
+    // stall inside the kernel against a slow trickle reader resetting SO_SNDTIMEO.
+    stream.set_nonblocking(true)?;
+    let mut written = 0usize;
+    while written < payload.len() {
+        let remaining = remaining_budget(deadline, timeout_ms)?;
+        match stream.write(&payload[written..]) {
+            Ok(0) => {
+                return Err(PresignError::ExternalSigner(
+                    "unix socket closed before request write completed".to_string(),
+                ));
+            }
+            Ok(n) => written += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
+            Err(e) => return Err(PresignError::Io(e)),
+        }
+    }
+
+    stream.set_nonblocking(false)?;
+    let rem = remaining_budget(deadline, timeout_ms)?;
+    let _ = stream.set_write_timeout(Some(rem));
+    if let Err(e) = stream.flush() {
         if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
             return Err(PresignError::ExternalSignerTimeout { timeout_ms });
         }
@@ -1171,5 +1247,89 @@ mod tests {
             read_bounded(&oversized[..], MAX_SIGNER_RESPONSE_BYTES),
             Err(PresignError::ExternalSigner(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_connect_slot_guard_bounds_inflight_and_releases_on_drop() {
+        static TEST_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+        let mut guards = Vec::new();
+        for _ in 0..MAX_INFLIGHT_UNIX_CONNECTS {
+            guards.push(
+                ConnectSlotGuard::try_acquire(&TEST_INFLIGHT, MAX_INFLIGHT_UNIX_CONNECTS).unwrap(),
+            );
+        }
+        assert_eq!(
+            TEST_INFLIGHT.load(Ordering::Acquire),
+            MAX_INFLIGHT_UNIX_CONNECTS
+        );
+
+        // Exceeding MAX_INFLIGHT_UNIX_CONNECTS must fail closed.
+        assert!(matches!(
+            ConnectSlotGuard::try_acquire(&TEST_INFLIGHT, MAX_INFLIGHT_UNIX_CONNECTS),
+            Err(PresignError::ExternalSigner(_))
+        ));
+
+        // Dropping one guard releases a slot for subsequent acquisition.
+        guards.pop();
+        assert_eq!(
+            TEST_INFLIGHT.load(Ordering::Acquire),
+            MAX_INFLIGHT_UNIX_CONNECTS - 1
+        );
+        let reacquired =
+            ConnectSlotGuard::try_acquire(&TEST_INFLIGHT, MAX_INFLIGHT_UNIX_CONNECTS).unwrap();
+        drop(reacquired);
+        drop(guards);
+        assert_eq!(TEST_INFLIGHT.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_socket_reader_enforces_total_write_deadline() {
+        use std::os::unix::net::UnixListener;
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("slow-reader.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+
+        let srv_handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+            let mut one = [0u8; 1];
+            loop {
+                if stop_rx.try_recv().is_ok() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+                match stream.read(&mut one) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                        continue
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let large_payload = vec![b'x'; 512 * 1024];
+        let start = Instant::now();
+        let err = invoke_unix_socket_signer(&sock_path, &large_payload, 150).unwrap_err();
+        let elapsed = start.elapsed();
+
+        let _ = stop_tx.send(());
+        srv_handle.join().unwrap();
+
+        assert!(
+            matches!(err, PresignError::ExternalSignerTimeout { timeout_ms: 150 }),
+            "expected timeout error on slow socket reader, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "partial write loop exceeded total deadline budget: {elapsed:?}"
+        );
     }
 }
