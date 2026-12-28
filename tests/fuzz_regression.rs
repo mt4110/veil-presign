@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
 use veil_presign::{
-    decode_base64_strict, decode_hex_fixed, generate_keypair, handle_stdio_signer_request,
-    sign_payload, validate_key_id, verify_envelope, DefenseLayer, ExternalSignerRequest,
-    PreSignEnvelope, SignRequest, SubjectKind, TrustedKey, VerifyOptions,
-    MAX_SIGNER_RESPONSE_BYTES, SIGNER_DOMAIN_V1, SIGNER_REQ_SCHEMA_V1,
+    canonical_signing_bytes, decode_base64_strict, decode_hex_fixed, encode_hex, generate_keypair,
+    handle_stdio_signer_request, sha256_bytes, sign_payload, validate_key_id, verify_envelope,
+    DefenseLayer, ExternalSignerRequest, PreSignEnvelope, PreSignPayload, SignRequest, SubjectKind,
+    TrustedKey, VerifyOptions, MAX_SIGNER_RESPONSE_BYTES, SCHEMA_VERSION_V1, SIGNER_DOMAIN_V1,
+    SIGNER_REQ_SCHEMA_V1,
 };
 
 const FUZZ_SEED: u64 = 0x5EED_F022_1919_0001;
@@ -298,14 +299,32 @@ fn fuzz_stdio_signer_request_handler() {
     let mut rng = Xorshift64Star::new(FUZZ_SEED ^ 0x1357_9BDF);
     let kp = generate_keypair("stdio-fuzz-key").expect("keypair");
 
+    let payload = PreSignPayload {
+        schema_version: SCHEMA_VERSION_V1,
+        subject_kind: SubjectKind::Binary,
+        subject_sha256: "42".repeat(32),
+        target_layers: vec![DefenseLayer::L1, DefenseLayer::L4],
+        host_binding: None,
+        monotonic_epoch: 1,
+        issued_at_unix: 1_700_000_000,
+        expires_at_unix: 1_700_003_600,
+        signer_key_id: kp.key_id.clone(),
+        cosign_bundle_sha256: None,
+    };
+    let canonical_msg = canonical_signing_bytes(&payload).expect("canonical signing bytes");
     let valid_req = ExternalSignerRequest {
         schema: SIGNER_REQ_SCHEMA_V1.to_string(),
         key_id: kp.key_id.clone(),
         domain: SIGNER_DOMAIN_V1.to_string(),
-        payload_sha256: "00".repeat(32),
-        canonical_message_hex: "aa".repeat(48),
+        payload_sha256: encode_hex(&sha256_bytes(&canonical_msg)),
+        canonical_message_hex: encode_hex(&canonical_msg),
     };
     let valid_req_bytes = serde_json::to_vec(&valid_req).expect("serialize signer request");
+
+    assert!(
+        handle_stdio_signer_request(&valid_req_bytes, &kp.key_id, &kp.signing_key).is_ok(),
+        "baseline valid stdio signer request must succeed before mutation"
+    );
 
     let oversized = vec![b' '; MAX_SIGNER_RESPONSE_BYTES + 1];
     let curated_bad: Vec<&[u8]> = vec![
