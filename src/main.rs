@@ -7,10 +7,15 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
+use veil_presign::rotation::{
+    init_trust_bundle, load_trust_bundle_file, revoke_device_key, rotate_device_key,
+    save_trust_bundle_file, verify_envelope_with_trust_bundle, verify_trust_bundle,
+    ManagedDeviceKey, OfflineSyncPolicy,
+};
 use veil_presign::{
-    exec_verified_command, generate_keypair, handle_stdio_signer_request, hash_file_pinned,
-    load_public_key_file, load_se_public_key_file, load_secret_key_file, read_bounded,
-    save_public_key_file, save_secret_key_file, sha256_file, sign_payload,
+    encode_hex, exec_verified_command, generate_keypair, handle_stdio_signer_request,
+    hash_file_pinned, load_public_key_file, load_se_public_key_file, load_secret_key_file,
+    read_bounded, save_public_key_file, save_secret_key_file, sha256_file, sign_payload,
     sign_payload_external_with_verifier, verify_envelope, verify_tree_manifest,
     AppleSecureEnclaveVerifier, DefenseLayer, ExecGateRequest, ExternalSignOptions,
     ExternalSignerTransport, HardwareAttestationVerifier, HostBinding, HostContext,
@@ -144,6 +149,105 @@ enum Commands {
         min_epoch: u64,
         #[arg(long)]
         now_unix: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage signed KeyTrustBundle v1 for automated key rotation & cross-device Kill-Switch (Lv 44)
+    Trust {
+        #[command(subcommand)]
+        command: TrustCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TrustCommands {
+    /// Initialize a root-signed KeyTrustBundle v1 with initial device key(s)
+    Init {
+        #[arg(long)]
+        authority_secret: PathBuf,
+        /// Initial device entries formatted as `<device_id>=<public_key_json_path>`
+        #[arg(long = "device-key")]
+        device_keys: Vec<String>,
+        #[arg(long, default_value_t = 86400 * 30)]
+        ttl_secs: u64,
+        #[arg(long)]
+        now_unix: Option<u64>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Rotate a device key with an overlapping grace period (zero disruption)
+    Rotate {
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        authority_secret: PathBuf,
+        #[arg(long)]
+        device_id: String,
+        #[arg(long)]
+        new_public_key: PathBuf,
+        #[arg(long, default_value_t = 3600)]
+        grace_secs: u64,
+        #[arg(long, default_value_t = 86400 * 30)]
+        ttl_secs: u64,
+        #[arg(long)]
+        now_unix: Option<u64>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Immediately revoke a device or key ID (Kill-Switch, zero grace period)
+    Revoke {
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        authority_secret: PathBuf,
+        #[arg(long)]
+        key_id: Option<String>,
+        #[arg(long)]
+        device_id: Option<String>,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        now_unix: Option<u64>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Verify a KeyTrustBundle v1 against pinned authority public key(s)
+    VerifyBundle {
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long, required = true)]
+        authority_public_key: Vec<PathBuf>,
+        #[arg(long, default_value_t = 1)]
+        min_bundle_epoch: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a PreSignEnvelope against a KeyTrustBundle v1 (with optional offline staleness gate)
+    VerifyEnvelope {
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long, required = true)]
+        authority_public_key: Vec<PathBuf>,
+        #[arg(long, default_value_t = 1)]
+        min_bundle_epoch: u64,
+        #[arg(long)]
+        envelope: PathBuf,
+        #[arg(long)]
+        subject: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        min_epoch: u64,
+        #[arg(long)]
+        kind: Option<SubjectKind>,
+        #[arg(long)]
+        require_layer: Option<DefenseLayer>,
+        #[arg(long)]
+        now_unix: Option<u64>,
+        #[arg(long)]
+        max_offline_staleness_secs: Option<u64>,
+        #[arg(long)]
+        last_sync_unix: Option<u64>,
+        #[arg(long, default_value_t = false)]
+        sync_required: bool,
         #[arg(long)]
         json: bool,
     },
@@ -532,6 +636,246 @@ fn run(cli: Cli) -> Result<i32, String> {
                 Ok(1)
             }
         }
+        Commands::Trust { command } => match command {
+            TrustCommands::Init {
+                authority_secret,
+                device_keys,
+                ttl_secs,
+                now_unix,
+                out,
+            } => {
+                let (auth_id, auth_sk) =
+                    load_secret_key_file(&authority_secret).map_err(|e| e.to_string())?;
+                let now = match now_unix {
+                    Some(ts) => ts,
+                    None => current_unix_secs()?,
+                };
+                let mut managed = Vec::with_capacity(device_keys.len());
+                for spec in &device_keys {
+                    let (dev_id, pk_path) = spec.split_once('=').ok_or_else(|| {
+                        format!("--device-key must be <device_id>=<public_key_path>, got: {spec}")
+                    })?;
+                    let tk = load_public_key_file(std::path::Path::new(pk_path))
+                        .map_err(|e| e.to_string())?;
+                    managed.push(ManagedDeviceKey {
+                        key_id: tk.key_id,
+                        device_id: dev_id.to_owned(),
+                        public_key_hex: encode_hex(tk.verifying_key.as_bytes()),
+                        not_before_unix: now,
+                        not_after_unix: now.saturating_add(ttl_secs),
+                        grace_until_unix: None,
+                        rotated_from_key_id: None,
+                    });
+                }
+                let bundle = init_trust_bundle(&auth_id, &auth_sk, managed, now)
+                    .map_err(|e| e.to_string())?;
+                save_trust_bundle_file(&out, &bundle).map_err(|e| e.to_string())?;
+                println!(
+                    "TRUST_INIT epoch={} authority={} active_keys={} out={}",
+                    bundle.bundle_epoch,
+                    bundle.authority_key_id,
+                    bundle.active_keys.len(),
+                    out.display()
+                );
+                Ok(0)
+            }
+            TrustCommands::Rotate {
+                bundle,
+                authority_secret,
+                device_id,
+                new_public_key,
+                grace_secs,
+                ttl_secs,
+                now_unix,
+                out,
+            } => {
+                let prev = load_trust_bundle_file(&bundle).map_err(|e| e.to_string())?;
+                let (auth_id, auth_sk) =
+                    load_secret_key_file(&authority_secret).map_err(|e| e.to_string())?;
+                let tk = load_public_key_file(&new_public_key).map_err(|e| e.to_string())?;
+                let now = match now_unix {
+                    Some(ts) => ts,
+                    None => current_unix_secs()?,
+                };
+                let new_key = ManagedDeviceKey {
+                    key_id: tk.key_id,
+                    device_id,
+                    public_key_hex: encode_hex(tk.verifying_key.as_bytes()),
+                    not_before_unix: now,
+                    not_after_unix: now.saturating_add(ttl_secs),
+                    grace_until_unix: None,
+                    rotated_from_key_id: None,
+                };
+                let next = rotate_device_key(&prev, &auth_id, &auth_sk, new_key, grace_secs, now)
+                    .map_err(|e| e.to_string())?;
+                save_trust_bundle_file(&out, &next).map_err(|e| e.to_string())?;
+                println!(
+                    "TRUST_ROTATE epoch={} active_keys={} grace_secs={} out={}",
+                    next.bundle_epoch,
+                    next.active_keys.len(),
+                    grace_secs,
+                    out.display()
+                );
+                Ok(0)
+            }
+            TrustCommands::Revoke {
+                bundle,
+                authority_secret,
+                key_id,
+                device_id,
+                reason,
+                now_unix,
+                out,
+            } => {
+                let prev = load_trust_bundle_file(&bundle).map_err(|e| e.to_string())?;
+                let (auth_id, auth_sk) =
+                    load_secret_key_file(&authority_secret).map_err(|e| e.to_string())?;
+                let now = match now_unix {
+                    Some(ts) => ts,
+                    None => current_unix_secs()?,
+                };
+                let next = revoke_device_key(
+                    &prev,
+                    &auth_id,
+                    &auth_sk,
+                    key_id.as_deref(),
+                    device_id.as_deref(),
+                    &reason,
+                    now,
+                )
+                .map_err(|e| e.to_string())?;
+                save_trust_bundle_file(&out, &next).map_err(|e| e.to_string())?;
+                println!(
+                    "TRUST_REVOKE epoch={} active_keys={} revocations={} out={}",
+                    next.bundle_epoch,
+                    next.active_keys.len(),
+                    next.revocations.len(),
+                    out.display()
+                );
+                Ok(0)
+            }
+            TrustCommands::VerifyBundle {
+                bundle,
+                authority_public_key,
+                min_bundle_epoch,
+                json,
+            } => {
+                let loaded = load_trust_bundle_file(&bundle).map_err(|e| e.to_string())?;
+                let authorities = authority_public_key
+                    .iter()
+                    .map(|p| load_public_key_file(p))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                let rep = verify_trust_bundle(&loaded, &authorities, min_bundle_epoch)
+                    .map_err(|e| e.to_string())?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "TRUST_BUNDLE_OK epoch={} active={} revoked={} sha256={}",
+                        rep.bundle_epoch,
+                        rep.active_key_count,
+                        rep.revocation_count,
+                        rep.bundle_sha256
+                    );
+                }
+                Ok(0)
+            }
+            TrustCommands::VerifyEnvelope {
+                bundle,
+                authority_public_key,
+                min_bundle_epoch,
+                envelope,
+                subject,
+                min_epoch,
+                kind,
+                require_layer,
+                now_unix,
+                max_offline_staleness_secs,
+                last_sync_unix,
+                sync_required,
+                json,
+            } => {
+                let loaded = load_trust_bundle_file(&bundle).map_err(|e| e.to_string())?;
+                let authorities = authority_public_key
+                    .iter()
+                    .map(|p| load_public_key_file(p))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                let env_raw = veil_presign::rotation::read_bounded_regular_string(
+                    &envelope,
+                    veil_presign::rotation::MAX_TRUST_BUNDLE_BYTES,
+                )
+                .map_err(|e| e.to_string())?;
+                let parsed_env: PreSignEnvelope =
+                    serde_json::from_str(&env_raw).map_err(|e| e.to_string())?;
+                let pinned = hash_file_pinned(&subject).map_err(|e| e.to_string())?;
+                let subject_digest = pinned.sha256;
+                let now = match now_unix {
+                    Some(ts) => ts,
+                    None => current_unix_secs()?,
+                };
+                if max_offline_staleness_secs.is_some() && last_sync_unix.is_none() {
+                    return Err(
+                        "--max-offline-staleness-secs requires explicit --last-sync-unix"
+                            .to_owned(),
+                    );
+                }
+                if last_sync_unix.is_some() && max_offline_staleness_secs.is_none() {
+                    return Err(
+                        "--last-sync-unix requires explicit --max-offline-staleness-secs"
+                            .to_owned(),
+                    );
+                }
+                let sync_policy = if sync_required
+                    || max_offline_staleness_secs.is_some()
+                    || last_sync_unix.is_some()
+                {
+                    Some(OfflineSyncPolicy {
+                        max_offline_staleness_secs,
+                        last_sync_unix,
+                        last_verified_bundle_epoch: min_bundle_epoch,
+                        sync_required,
+                    })
+                } else {
+                    None
+                };
+                let opts = VerifyOptions {
+                    now_unix: now,
+                    min_monotonic_epoch: min_epoch,
+                    expected_subject_kind: kind,
+                    required_layer: require_layer,
+                    host_context: None,
+                    expected_cosign_bundle_sha256: None,
+                    trusted_keys: vec![],
+                };
+                let rep = verify_envelope_with_trust_bundle(
+                    &loaded,
+                    &authorities,
+                    min_bundle_epoch,
+                    &parsed_env,
+                    &subject_digest,
+                    &opts,
+                    sync_policy.as_ref(),
+                )
+                .map_err(|e| e.to_string())?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "TRUST_ENVELOPE_OK signer={} epoch={}",
+                        rep.signer_key_id, rep.monotonic_epoch
+                    );
+                }
+                Ok(0)
+            }
+        },
     }
 }
 

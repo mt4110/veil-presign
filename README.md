@@ -45,6 +45,63 @@ veil-presign exec-gate \
   --min-epoch 1 \
   --require-layer L2 \
   -- /usr/local/bin/tool --version
+
+# 5. Audit a tree manifest in one fail-closed pass
+veil-presign audit-tree \
+  --manifest ./manifest.json \
+  --public-key root.public.json \
+  --min-epoch 1 \
+  --json
+
+# 6. External signer & Apple Secure Enclave v2 hardware attestation
+veil-presign sign \
+  --subject ./policy.json \
+  --kind policy \
+  --layers L1,L6 \
+  --epoch 1 \
+  --key-id hub-se-1 \
+  --signer-cmd /path/to/veil-se-signer \
+  --se-public-key ./se.public.json \
+  --out ./policy.envelope.json
+# Reference stdio signer for software testing:
+# veil-presign signer-stdio --secret-key root.secret.json
+
+# 7. Automated key rotation & cross-device Kill-Switch (`KeyTrustBundleV1`)
+veil-presign trust init \
+  --authority-secret root.secret.json \
+  --device-key macbook=macbook-k1.public.json \
+  --out trust-bundle.json
+
+veil-presign trust rotate \
+  --bundle trust-bundle.json \
+  --authority-secret root.secret.json \
+  --device-id macbook \
+  --new-public-key macbook-k2.public.json \
+  --grace-secs 3600 \
+  --out trust-bundle.json
+
+veil-presign trust revoke \
+  --bundle trust-bundle.json \
+  --authority-secret root.secret.json \
+  --device-id macbook \
+  --reason lost_device_killswitch \
+  --out trust-bundle.json
+
+veil-presign trust verify-bundle \
+  --bundle trust-bundle.json \
+  --authority-public-key root.public.json \
+  --min-bundle-epoch 1 \
+  --json
+
+veil-presign trust verify-envelope \
+  --bundle trust-bundle.json \
+  --authority-public-key root.public.json \
+  --min-bundle-epoch 1 \
+  --envelope policy.envelope.json \
+  --subject ./policy.json \
+  --max-offline-staleness-secs 3600 \
+  --last-sync-unix 1800000000 \
+  --json
 ```
 
 ## License
