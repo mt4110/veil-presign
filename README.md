@@ -10,8 +10,8 @@ Build-time provenance (SLSA + Cosign) proves how an artifact was built, while `v
 - **Rollback protection**: strictly enforces `monotonic_epoch >= min_monotonic_epoch` and `issued_at_unix <= now < expires_at_unix`.
 - **Host & inode binding**: optional `os`, `arch`, `workload_id`, and Linux `(dev, ino)` pinning.
 - **Linux TOCTOU-resistant `exec-gate`**: pins the target with `O_PATH | O_NOFOLLOW | O_CLOEXEC`, rejects symlinks and world-writable files, streams SHA-256 from `/proc/self/fd/<opath_fd>`, verifies the envelope, and executes `/proc/self/fd/<read_fd>` with zero `unsafe` code.
-- **Purpose-scoped `KeyTrustBundleV2` & Linux HW Root of Trust**: root-signed trust bundles (`veil-presign.trust-bundle.v2`, domain-separated from v1 to prevent scope-stripping downgrades) bind strict ASCII `--purpose-scope` claims per key with fail-closed verification, alongside Linux TPM 2.0 / FIDO2 HID attestation verification (`--linux-hw-public-key`) and read-only host discovery (`trust probe-hw`).
-- **Direct production-code Kani proofs**: `src/kani_proofs.rs` verifies the actual production temporal, epoch, host-binding, constant-time digest, hex codec, layer canonicalization, and canonical-byte framing functions directly.
+- **Heterogeneous Hardware Root of Trust (`KeyTrustBundleV2`, TPM 2.0, FIDO2, PIV, Apple SE)**: root-signed trust bundles (`veil-presign.trust-bundle.v2`, domain-separated from v1 to prevent scope-stripping downgrades) bind strict ASCII `--purpose-scope` claims per key with fail-closed verification. Supports heterogeneous hardware RoT verification across TCG TPM 2.0 (`TPMS_ATTEST` Quote + SHA-256 PCR selection/digest + restricted AK attributes), CTAP2/FIDO2 (`authenticatorData || clientDataHash` ES256 with `UP`/`UV` and no cloud-sync `BE`/`BS` flags), NIST SP 800-73-4 PIV, and Apple Secure Enclave low-S P-256 ECDSA attestations, plus read-only host discovery (`trust probe-hw --tpm2-cap`).
+- **Direct production-code Kani proofs (Lv 61)**: `src/kani_proofs.rs` formally verifies the actual production temporal, epoch, host-binding, constant-time digest, hex codec, layer canonicalization, and canonical-byte framing functions directly, complemented by `tests/lv61_property_fuzz.rs`.
 
 ## CLI Usage
 
@@ -122,9 +122,25 @@ veil-presign trust verify-envelope \
   --last-sync-unix 1800000000 \
   --json
 
-# 8. Read-only host hardware Root of Trust probe (TPM 2.0 / FIDO2 HID)
+# 8. Read-only host hardware Root of Trust probe & TPM 2.0 / FIDO2 verification
 veil-presign trust probe-hw
-veil-presign trust probe-hw --json
+veil-presign trust probe-hw --tpm2-cap --json
+
+veil-presign trust tpm2-quote-verify \
+  --attestation ./tpm2-quote.attest.json \
+  --public-key ./tpm2-ak.public.json \
+  --expected-extra-data-hex <64-hex-sha256> \
+  --expected-pcr-digest-hex <64-hex-sha256> \
+  --expected-pcrs 0,4,7 \
+  --json
+
+veil-presign trust fido2-verify \
+  --assertion ./fido2.assertion.json \
+  --public-key ./fido2.public.json \
+  --rp-id veil.example.internal \
+  --expected-client-hash-hex <64-hex-sha256> \
+  --require-uv \
+  --json
 ```
 
 ## License

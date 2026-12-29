@@ -82,10 +82,13 @@ pub const DEFAULT_TPM2_PERSISTENT_AK_HANDLE: u32 = 0x8101_0001;
 /// Mandatory TCG TPM 2.0 Part 2 `TPMA_OBJECT` bits for a non-duplicable restricted signing AK.
 pub const TPMA_OBJECT_FIXED_TPM: u32 = 0x0000_0002;
 pub const TPMA_OBJECT_FIXED_PARENT: u32 = 0x0000_0010;
+pub const TPMA_OBJECT_SENSITIVE_DATA_ORIGIN: u32 = 0x0000_0020;
 pub const TPMA_OBJECT_RESTRICTED: u32 = 0x0001_0000;
+pub const TPMA_OBJECT_DECRYPT: u32 = 0x0002_0000;
 pub const TPMA_OBJECT_SIGN_ENCRYPT: u32 = 0x0004_0000;
 pub const MANDATORY_TPM2_AK_OBJECT_ATTRIBUTES: u32 = TPMA_OBJECT_FIXED_TPM
     | TPMA_OBJECT_FIXED_PARENT
+    | TPMA_OBJECT_SENSITIVE_DATA_ORIGIN
     | TPMA_OBJECT_RESTRICTED
     | TPMA_OBJECT_SIGN_ENCRYPT;
 
@@ -723,7 +726,12 @@ pub fn parse_tpm2_read_public_response(
     {
         let missing = MANDATORY_TPM2_AK_OBJECT_ATTRIBUTES & !object_attributes;
         return Err(PresignError::AttestationPolicyViolation(format!(
-            "TPM2_ReadPublic AK object_attributes 0x{object_attributes:08x} missing mandatory restricted AK flags 0x{missing:08x} (required: fixedTPM|fixedParent|restricted|sign_encrypt)"
+            "TPM2_ReadPublic AK object_attributes 0x{object_attributes:08x} missing mandatory restricted AK flags 0x{missing:08x} (required: fixedTPM|fixedParent|sensitiveDataOrigin|restricted|sign_encrypt)"
+        )));
+    }
+    if (object_attributes & TPMA_OBJECT_DECRYPT) != 0 {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "TPM2_ReadPublic AK object_attributes 0x{object_attributes:08x} sets forbidden TPMA_OBJECT_DECRYPT (0x{TPMA_OBJECT_DECRYPT:08x}) on restricted signing AK"
         )));
     }
     let _auth_policy = pcur.read_tpm2b(64, "authPolicy")?;
@@ -1869,6 +1877,12 @@ pub struct SocketTpm2Transport {
 
 impl SocketTpm2Transport {
     pub fn connect_tcp(addr: SocketAddr, timeout_ms: u64) -> Result<Self, PresignError> {
+        if !addr.ip().is_loopback() {
+            return Err(PresignError::UnsafeTarget(format!(
+                "TPM2 TCP transport refuses non-loopback address {}",
+                addr.ip()
+            )));
+        }
         let timeout = validate_tpm2_socket_timeout_ms(timeout_ms)?;
         let stream = TcpStream::connect_timeout(&addr, timeout)?;
         stream.set_nodelay(true)?;
@@ -2306,11 +2320,13 @@ mod tests {
         let ok_frame = build_read_public_frame_with_attrs(&sec1, DEFAULT_TPM2_AK_OBJECT_ATTRIBUTES);
         assert!(parse_tpm2_read_public_response(&ok_frame).is_ok());
 
-        // Clearing any mandatory bit (FIXED_TPM, FIXED_PARENT, RESTRICTED, SIGN_ENCRYPT) fails closed.
+        // Clearing any mandatory bit (FIXED_TPM, FIXED_PARENT, SENSITIVE_DATA_ORIGIN, RESTRICTED,
+        // SIGN_ENCRYPT) fails closed.
         for missing_flag in [
             TPMA_OBJECT_RESTRICTED,
             TPMA_OBJECT_FIXED_TPM,
             TPMA_OBJECT_FIXED_PARENT,
+            TPMA_OBJECT_SENSITIVE_DATA_ORIGIN,
             TPMA_OBJECT_SIGN_ENCRYPT,
         ] {
             let bad_attrs = DEFAULT_TPM2_AK_OBJECT_ATTRIBUTES & !missing_flag;
@@ -2319,6 +2335,29 @@ mod tests {
             assert!(
                 err.to_string().contains("object_attributes"),
                 "expected object_attributes failure for missing 0x{missing_flag:08x}, got: {err}"
+            );
+        }
+
+        // Setting forbidden TPMA_OBJECT_DECRYPT on a restricted signing AK fails closed.
+        let decrypt_attrs = DEFAULT_TPM2_AK_OBJECT_ATTRIBUTES | TPMA_OBJECT_DECRYPT;
+        let decrypt_frame = build_read_public_frame_with_attrs(&sec1, decrypt_attrs);
+        let decrypt_err = parse_tpm2_read_public_response(&decrypt_frame).unwrap_err();
+        assert!(
+            decrypt_err.to_string().contains("TPMA_OBJECT_DECRYPT"),
+            "expected TPMA_OBJECT_DECRYPT rejection, got: {decrypt_err}"
+        );
+    }
+
+    #[test]
+    fn socket_tpm2_connect_tcp_rejects_non_loopback_addresses_fail_closed() {
+        for raw_addr in ["192.0.2.1:2321", "0.0.0.0:2321", "[2001:db8::1]:2321"] {
+            let addr: SocketAddr = raw_addr.parse().unwrap();
+            let err = SocketTpm2Transport::connect_tcp(addr, DEFAULT_TPM2_SOCKET_TIMEOUT_MS)
+                .err()
+                .expect("non-loopback TPM2 TCP address must be rejected");
+            assert!(
+                matches!(err, PresignError::UnsafeTarget(_)),
+                "expected UnsafeTarget for {raw_addr}, got {err:?}"
             );
         }
     }

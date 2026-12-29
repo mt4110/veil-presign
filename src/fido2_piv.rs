@@ -30,8 +30,11 @@ pub const FIDO2_MIN_AUTH_DATA_BYTES: usize = 37;
 pub const FIDO2_MAX_AUTH_DATA_BYTES: usize = 1024;
 pub const FIDO2_FLAG_UP: u8 = 0x01;
 pub const FIDO2_FLAG_UV: u8 = 0x04;
+pub const FIDO2_FLAG_BE: u8 = 0x08;
+pub const FIDO2_FLAG_BS: u8 = 0x10;
 pub const FIDO2_FLAG_AT: u8 = 0x40;
 pub const FIDO2_FLAG_ED: u8 = 0x80;
+pub const FIDO2_FORBIDDEN_SYNC_AND_RESERVED_FLAGS: u8 = 0x02 | FIDO2_FLAG_BE | FIDO2_FLAG_BS | 0x20;
 
 pub const MAX_FIDO2_PIV_DER_SIG_BYTES: usize = 80;
 pub const MAX_FIDO2_PIV_FILE_BYTES: u64 = 16 * 1024;
@@ -314,6 +317,11 @@ pub fn verify_fido2_assertion(
             "FIDO2 assertion ED (0x80) unparsed CBOR extensions are rejected fail-closed"
                 .to_owned(),
         ));
+    }
+    if (flags & FIDO2_FORBIDDEN_SYNC_AND_RESERVED_FLAGS) != 0 {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "FIDO2 assertion authenticatorData sets forbidden backup/sync or reserved flags (0x{flags:02x}); only UP (0x01) and UV (0x04) are permitted"
+        )));
     }
     if auth_data.len() != FIDO2_MIN_AUTH_DATA_BYTES {
         return Err(PresignError::AttestationPolicyViolation(format!(
@@ -1133,6 +1141,31 @@ mod tests {
             verify_fido2_assertion(&a_ed_ext, &pinned, "veil.unit.local", &client_hash, false)
                 .unwrap_err();
         assert!(err_ed_ext.to_string().contains("ED (0x80)"));
+
+        // 4b. Cloud-synced passkey flags (BE=0x08, BS=0x10) and reserved bits (0x02, 0x20) -> rejected
+        for forbidden_bits in [
+            0x02u8,
+            FIDO2_FLAG_BE,
+            FIDO2_FLAG_BS,
+            FIDO2_FLAG_BE | FIDO2_FLAG_BS,
+            0x20u8,
+        ] {
+            let a_sync = fido
+                .sign_assertion_with_flags(
+                    &client_hash,
+                    FIDO2_FLAG_UP | FIDO2_FLAG_UV | forbidden_bits,
+                )
+                .unwrap();
+            let err_sync =
+                verify_fido2_assertion(&a_sync, &pinned, "veil.unit.local", &client_hash, true)
+                    .unwrap_err();
+            assert!(
+                err_sync
+                    .to_string()
+                    .contains("forbidden backup/sync or reserved flags"),
+                "expected forbidden flag rejection for 0x{forbidden_bits:02x}, got: {err_sync}"
+            );
+        }
 
         // 5. Unscoped pin (`purpose_scopes: []`) MUST reject assertion claiming non-empty `purpose_scopes`
         let valid_scoped = fido.sign_assertion(&client_hash, true).unwrap();
