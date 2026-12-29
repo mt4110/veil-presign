@@ -12,14 +12,18 @@ use veil_presign::rotation::{
     verify_trust_bundle, write_atomic_regular_file, ManagedDeviceKey, OfflineSyncPolicy,
 };
 use veil_presign::{
-    encode_hex, exec_verified_command, generate_keypair, handle_stdio_signer_request,
-    hash_file_pinned, load_linux_hw_public_key_file, load_public_key_file, load_se_public_key_file,
-    load_secret_key_file, probe_linux_hw_rot, read_bounded, save_public_key_file,
-    save_secret_key_file, sha256_file, sign_payload, sign_payload_external_with_verifier,
-    verify_envelope, verify_tree_manifest, AppleSecureEnclaveVerifier, DefenseLayer,
-    ExecGateRequest, ExternalSignOptions, ExternalSignerTransport, HardwareAttestationVerifier,
-    HostBinding, HostContext, LinuxHwAttestationVerifier, PreSignEnvelope, SignRequest,
-    SubjectKind, VerifyOptions, DEFAULT_SIGNER_TIMEOUT_MS, MAX_SIGNER_RESPONSE_BYTES,
+    decode_hex_fixed, encode_hex, exec_verified_command, generate_keypair,
+    handle_stdio_signer_request, hash_file_pinned, load_fido2_assertion_file,
+    load_fido2_public_key_file, load_linux_hw_public_key_file, load_public_key_file,
+    load_se_public_key_file, load_secret_key_file, load_tpm2_public_key_file,
+    load_tpm2_quote_attestation_file, probe_linux_hw_rot, probe_linux_hw_rot_with_tpm2_cap,
+    read_bounded, save_public_key_file, save_secret_key_file, sha256_file, sign_payload,
+    sign_payload_external_with_verifier, verify_envelope, verify_fido2_assertion,
+    verify_tpm2_quote_attestation_struct, verify_tree_manifest, AppleSecureEnclaveVerifier,
+    DefenseLayer, ExecGateRequest, ExternalSignOptions, ExternalSignerTransport,
+    HardwareAttestationVerifier, HostBinding, HostContext, LinuxHwAttestationVerifier,
+    PreSignEnvelope, SignRequest, SubjectKind, VerifyOptions, DEFAULT_SIGNER_TIMEOUT_MS,
+    MAX_SIGNER_RESPONSE_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -265,6 +269,37 @@ enum TrustCommands {
     },
     /// Read-only non-destructive probe of host hardware Root of Trust (TPM 2.0 / FIDO2 HID)
     ProbeHw {
+        /// Optional strictly read-only TPM2_CC_GetCapability query on /dev/tpmrm0
+        #[arg(long)]
+        tpm2_cap: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a TCG TPM 2.0 TPMS_ATTEST Quote + SHA-256 PCR digest & P-256 low-S signature
+    Tpm2QuoteVerify {
+        #[arg(long)]
+        attestation: PathBuf,
+        #[arg(long)]
+        public_key: PathBuf,
+        #[arg(long)]
+        expected_extra_data_hex: String,
+        #[arg(long)]
+        expected_pcr_digest_hex: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify a CTAP2 / FIDO2 hardware assertion (authenticatorData || clientDataHash ES256)
+    Fido2Verify {
+        #[arg(long)]
+        assertion: PathBuf,
+        #[arg(long)]
+        public_key: PathBuf,
+        #[arg(long)]
+        rp_id: String,
+        #[arg(long)]
+        expected_client_hash_hex: String,
+        #[arg(long)]
+        require_uv: bool,
         #[arg(long)]
         json: bool,
     },
@@ -954,12 +989,34 @@ fn run(cli: Cli) -> Result<i32, String> {
                 }
                 Ok(0)
             }
-            TrustCommands::ProbeHw { json } => {
-                let report = probe_linux_hw_rot();
+            TrustCommands::ProbeHw { tpm2_cap, json } => {
+                let report = if tpm2_cap {
+                    probe_linux_hw_rot_with_tpm2_cap()
+                } else {
+                    probe_linux_hw_rot()
+                };
                 if json {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                } else if let Some(ref cap) = report.tpm2_capability_probe {
+                    let tier_str = cap
+                        .evidence_tier
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| "none".to_owned());
+                    println!(
+                        "HW_ROT_PROBE os={} arch={} tpm2_rm={} tpm2_raw={} tpm2_accessible={} fido2_hid={} recommended_tier={} mode={} tpm2_cap_accessible={} tpm2_evidence_tier={}",
+                        report.os,
+                        report.arch,
+                        report.tpm2_rm_present,
+                        report.tpm2_raw_present,
+                        report.tpm2_accessible,
+                        report.fido2_hid_present,
+                        report.recommended_tier,
+                        report.mode,
+                        cap.accessible,
+                        tier_str
                     );
                 } else {
                     println!(
@@ -972,6 +1029,87 @@ fn run(cli: Cli) -> Result<i32, String> {
                         report.fido2_hid_present,
                         report.recommended_tier,
                         report.mode
+                    );
+                }
+                Ok(0)
+            }
+            TrustCommands::Tpm2QuoteVerify {
+                attestation,
+                public_key,
+                expected_extra_data_hex,
+                expected_pcr_digest_hex,
+                json,
+            } => {
+                let attest_file =
+                    load_tpm2_quote_attestation_file(&attestation).map_err(|e| e.to_string())?;
+                let pinned_key =
+                    load_tpm2_public_key_file(&public_key).map_err(|e| e.to_string())?;
+                let expected_extra =
+                    decode_hex_fixed::<32>(&expected_extra_data_hex, "expected_extra_data_hex")
+                        .map_err(|e| e.to_string())?;
+                let expected_pcr =
+                    decode_hex_fixed::<32>(&expected_pcr_digest_hex, "expected_pcr_digest_hex")
+                        .map_err(|e| e.to_string())?;
+                let rep = verify_tpm2_quote_attestation_struct(
+                    &attest_file,
+                    &pinned_key,
+                    &expected_extra,
+                    &expected_pcr,
+                )
+                .map_err(|e| e.to_string())?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "TPM2_QUOTE_OK evidence_tier={} pcrs={:?} pcr_digest={} firmware_version=0x{:016x}",
+                        rep.evidence_tier,
+                        rep.pcr_indices,
+                        rep.pcr_digest_sha256,
+                        rep.firmware_version
+                    );
+                }
+                Ok(0)
+            }
+            TrustCommands::Fido2Verify {
+                assertion,
+                public_key,
+                rp_id,
+                expected_client_hash_hex,
+                require_uv,
+                json,
+            } => {
+                let assertion_file =
+                    load_fido2_assertion_file(&assertion).map_err(|e| e.to_string())?;
+                let pinned_key =
+                    load_fido2_public_key_file(&public_key).map_err(|e| e.to_string())?;
+                let expected_client_hash =
+                    decode_hex_fixed::<32>(&expected_client_hash_hex, "expected_client_hash_hex")
+                        .map_err(|e| e.to_string())?;
+                let rep = verify_fido2_assertion(
+                    &assertion_file,
+                    &pinned_key,
+                    &rp_id,
+                    &expected_client_hash,
+                    require_uv,
+                )
+                .map_err(|e| e.to_string())?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "FIDO2_ASSERTION_OK evidence_tier={} key_id={} rp_id={} sign_count={} up={} uv={}",
+                        rep.evidence_tier,
+                        rep.key_id,
+                        rep.rp_id,
+                        rep.sign_count,
+                        rep.user_present,
+                        rep.user_verified
                     );
                 }
                 Ok(0)

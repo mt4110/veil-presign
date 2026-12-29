@@ -483,6 +483,9 @@ pub struct KeyTrustBundleV1 {
     pub signature_hex: String,
 }
 
+/// Scoped v2 alias (`veil-presign.trust-bundle.v2`) for `KeyTrustBundleV1`.
+pub type KeyTrustBundleV2 = KeyTrustBundleV1;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfflineSyncPolicy {
     pub max_offline_staleness_secs: Option<u64>,

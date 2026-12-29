@@ -14,6 +14,7 @@ use crate::rotation::{
     normalize_purpose_scopes, read_bounded_regular_string, validate_canonical_purpose_scopes,
     validate_purpose_scope, write_atomic_regular_file,
 };
+use crate::tpm2_protocol::{ReadOnlyDeviceTpm2Probe, Tpm2CapabilityProbeReport};
 use crate::types::{PresignError, TrustedKey};
 use ed25519_dalek::{Signer as EdSigner, SigningKey as EdSigningKey};
 use p256::ecdsa::{
@@ -90,6 +91,8 @@ pub struct LinuxHwRotProbeReport {
     pub arch: String,
     pub recommended_tier: AttestationTier,
     pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tpm2_capability_probe: Option<Tpm2CapabilityProbeReport>,
 }
 
 fn validate_linux_hw_tier(tier: AttestationTier) -> Result<(), PresignError> {
@@ -1017,6 +1020,7 @@ fn probe_hw_rot_impl(
         arch: arch.to_owned(),
         recommended_tier,
         mode: PROBE_MODE_READ_ONLY.to_owned(),
+        tpm2_capability_probe: None,
     }
 }
 
@@ -1030,6 +1034,15 @@ pub fn probe_linux_hw_rot() -> LinuxHwRotProbeReport {
         std::env::consts::ARCH,
         true,
     )
+}
+
+/// Strictly read-only hardware root-of-trust host probe enhanced with an optional
+/// read-only `TPM2_CC_GetCapability` query on `/dev/tpmrm0` (reporting `evidence_tier` honestly).
+pub fn probe_linux_hw_rot_with_tpm2_cap() -> LinuxHwRotProbeReport {
+    let mut report = probe_linux_hw_rot();
+    let mut cap_probe = ReadOnlyDeviceTpm2Probe::default();
+    report.tpm2_capability_probe = Some(cap_probe.probe_capabilities());
+    report
 }
 
 /// Strictly read-only hardware probe against a caller-specified directory (useful for
