@@ -5,6 +5,7 @@ pub mod audit_tree;
 pub mod canonical;
 pub mod exec_gate;
 pub mod external_signer;
+pub mod rotation;
 pub mod se_attestation;
 pub mod sign;
 pub mod types;
