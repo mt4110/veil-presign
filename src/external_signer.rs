@@ -129,6 +129,31 @@ pub struct ExternalSignOutcome {
     pub attestation_report: ExternalSignerAttestationReport,
 }
 
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard RFC 4648 base64 encoder with `=` padding.
+pub fn encode_base64_standard(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(B64_ALPHABET[(b0 >> 2) as usize] as char);
+        out.push(B64_ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_ALPHABET[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 #[inline]
 fn decode_b64_char(b: u8) -> Option<u8> {
     match b {
@@ -226,7 +251,10 @@ fn decode_hex_nibble_lower(b: u8) -> Option<u8> {
     }
 }
 
-fn decode_hex_variable(input: &str, field: &'static str) -> Result<Vec<u8>, PresignError> {
+pub(crate) fn decode_hex_variable(
+    input: &str,
+    field: &'static str,
+) -> Result<Vec<u8>, PresignError> {
     let bytes = input.as_bytes();
     if bytes.is_empty() || bytes.len() % 2 != 0 {
         return Err(PresignError::InvalidHex {
@@ -904,29 +932,8 @@ mod tests {
     use super::*;
     use crate::sign::generate_keypair;
 
-    const B64_ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
     fn encode_b64(input: &[u8]) -> String {
-        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-        for chunk in input.chunks(3) {
-            let b0 = chunk[0];
-            let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
-            let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
-            out.push(B64_ALPHABET[(b0 >> 2) as usize] as char);
-            out.push(B64_ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-            if chunk.len() > 1 {
-                out.push(B64_ALPHABET[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
-            } else {
-                out.push('=');
-            }
-            if chunk.len() > 2 {
-                out.push(B64_ALPHABET[(b2 & 0x3f) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-        out
+        encode_base64_standard(input)
     }
 
     #[test]

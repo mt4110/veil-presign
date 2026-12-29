@@ -16,26 +16,88 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 #[cfg(target_os = "macos")]
 const O_NOFOLLOW_FLAG: i32 = 0x0100;
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-const O_NOFOLLOW_FLAG: i32 = 0x10000;
-#[cfg(all(
-    target_os = "linux",
-    not(any(target_arch = "aarch64", target_arch = "arm"))
-))]
-const O_NOFOLLOW_FLAG: i32 = 0x20000;
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW_FLAG: i32 = libc::O_NOFOLLOW;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 const O_NOFOLLOW_FLAG: i32 = 0;
 
 #[cfg(target_os = "macos")]
 const O_NONBLOCK_FLAG: i32 = 0x0004;
 #[cfg(target_os = "linux")]
-const O_NONBLOCK_FLAG: i32 = 0x0800;
+const O_NONBLOCK_FLAG: i32 = libc::O_NONBLOCK;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 const O_NONBLOCK_FLAG: i32 = 0;
 
 pub const TRUST_BUNDLE_SCHEMA_V1: &str = "veil-presign.trust-bundle.v1";
+pub const TRUST_BUNDLE_SCHEMA_V2: &str = "veil-presign.trust-bundle.v2";
 pub const TRUST_BUNDLE_DOMAIN_V1: &[u8] = b"VEIL_PRESIGN_TRUST_BUNDLE_V1\0";
+pub const TRUST_BUNDLE_DOMAIN_V2: &[u8] = b"VEIL_PRESIGN_TRUST_BUNDLE_V2\0";
 pub const MAX_TRUST_BUNDLE_BYTES: u64 = 1024 * 1024;
+pub const MAX_PURPOSE_SCOPE_LEN: usize = 64;
+pub const MAX_PURPOSE_SCOPES_PER_KEY: usize = 32;
+
+/// Validate a single key purpose scope identifier (strict ASCII `[a-z0-9._-]`, 1..=64 bytes,
+/// rejecting wildcards `*`/`?` and reserved blanket name `all`).
+pub fn validate_purpose_scope(scope: &str) -> Result<(), PresignError> {
+    if scope.is_empty() || scope.len() > MAX_PURPOSE_SCOPE_LEN {
+        return Err(PresignError::InvalidField(format!(
+            "purpose_scope must be 1..={MAX_PURPOSE_SCOPE_LEN} bytes"
+        )));
+    }
+    if scope == "all" {
+        return Err(PresignError::InvalidField(
+            "purpose_scope must not be wildcard/blanket 'all'".to_owned(),
+        ));
+    }
+    if !scope
+        .bytes()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+    {
+        return Err(PresignError::InvalidField(format!(
+            "purpose_scope '{scope}' contains disallowed characters (allowed: [a-z0-9._-], no wildcards)"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate, sort, and deduplicate a list of purpose scopes into canonical order.
+pub fn normalize_purpose_scopes(scopes: &[String]) -> Result<Vec<String>, PresignError> {
+    let mut normalized = Vec::with_capacity(scopes.len());
+    for s in scopes {
+        validate_purpose_scope(s)?;
+        normalized.push(s.clone());
+    }
+    normalized.sort();
+    normalized.dedup();
+    if normalized.len() > MAX_PURPOSE_SCOPES_PER_KEY {
+        return Err(PresignError::InvalidField(format!(
+            "purpose_scopes count exceeds maximum of {MAX_PURPOSE_SCOPES_PER_KEY}"
+        )));
+    }
+    Ok(normalized)
+}
+
+/// Fail-closed check that `purpose_scopes` are all valid, bounded, strictly sorted, and deduplicated.
+pub fn validate_canonical_purpose_scopes(scopes: &[String]) -> Result<(), PresignError> {
+    if scopes.len() > MAX_PURPOSE_SCOPES_PER_KEY {
+        return Err(PresignError::InvalidField(format!(
+            "purpose_scopes count exceeds maximum of {MAX_PURPOSE_SCOPES_PER_KEY}"
+        )));
+    }
+    let mut prev: Option<&str> = None;
+    for s in scopes {
+        validate_purpose_scope(s)?;
+        if let Some(p) = prev {
+            if s.as_str() <= p {
+                return Err(PresignError::InvalidField(
+                    "purpose_scopes must be strictly sorted and deduplicated".to_owned(),
+                ));
+            }
+        }
+        prev = Some(s.as_str());
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,6 +118,8 @@ pub struct ManagedDeviceKey {
     pub grace_until_unix: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotated_from_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub purpose_scopes: Vec<String>,
 }
 
 impl ManagedDeviceKey {
@@ -64,6 +128,10 @@ impl ManagedDeviceKey {
             Some(grace) => self.not_after_unix.min(grace),
             None => self.not_after_unix,
         }
+    }
+
+    pub fn allows_purpose_scope(&self, required_scope: &str) -> bool {
+        !self.purpose_scopes.is_empty() && self.purpose_scopes.iter().any(|s| s == required_scope)
     }
 }
 
@@ -143,14 +211,23 @@ fn push_opt_u64(buf: &mut Vec<u8>, opt: Option<u64>) {
     }
 }
 
-/// Length-prefixed deterministic canonical signing bytes for `KeyTrustBundleV1`.
+/// Length-prefixed deterministic canonical signing bytes for `KeyTrustBundleV1` (schema v1 and v2).
+///
+/// - Schema v1 (`veil-presign.trust-bundle.v1`): forbids non-empty `purpose_scopes` and emits the
+///   exact historical v1 byte layout for 100% backward compatibility with existing v1 signatures.
+/// - Schema v2 (`veil-presign.trust-bundle.v2`): uses distinct domain `TRUST_BUNDLE_DOMAIN_V2` and
+///   unconditionally commits each active key's sorted/deduplicated `purpose_scopes`, preventing
+///   scope-stripping and v2-to-v1 downgrade attacks.
 pub fn canonical_trust_bundle_bytes(bundle: &KeyTrustBundleV1) -> Result<Vec<u8>, PresignError> {
-    if bundle.schema_version != TRUST_BUNDLE_SCHEMA_V1 {
-        return Err(PresignError::InvalidField(format!(
-            "unsupported trust bundle schema_version: {}",
-            bundle.schema_version
-        )));
-    }
+    let is_v2 = match bundle.schema_version.as_str() {
+        TRUST_BUNDLE_SCHEMA_V1 => false,
+        TRUST_BUNDLE_SCHEMA_V2 => true,
+        other => {
+            return Err(PresignError::InvalidField(format!(
+                "unsupported trust bundle schema_version: {other}"
+            )));
+        }
+    };
     validate_key_id(&bundle.authority_key_id)?;
     if bundle.bundle_epoch == 0 {
         return Err(PresignError::InvalidField(
@@ -158,7 +235,11 @@ pub fn canonical_trust_bundle_bytes(bundle: &KeyTrustBundleV1) -> Result<Vec<u8>
         ));
     }
     let mut out = Vec::with_capacity(512);
-    out.extend_from_slice(TRUST_BUNDLE_DOMAIN_V1);
+    out.extend_from_slice(if is_v2 {
+        TRUST_BUNDLE_DOMAIN_V2
+    } else {
+        TRUST_BUNDLE_DOMAIN_V1
+    });
     push_len_prefixed(&mut out, bundle.schema_version.as_bytes())?;
     push_len_prefixed(&mut out, bundle.authority_key_id.as_bytes())?;
     out.extend_from_slice(&bundle.bundle_epoch.to_be_bytes());
@@ -173,6 +254,14 @@ pub fn canonical_trust_bundle_bytes(bundle: &KeyTrustBundleV1) -> Result<Vec<u8>
         if let Some(prev_id) = &k.rotated_from_key_id {
             validate_key_id(prev_id)?;
         }
+        if is_v2 {
+            validate_canonical_purpose_scopes(&k.purpose_scopes)?;
+        } else if !k.purpose_scopes.is_empty() {
+            return Err(PresignError::InvalidField(format!(
+                "schema {TRUST_BUNDLE_SCHEMA_V1} forbids non-empty purpose_scopes on key_id={}; use {TRUST_BUNDLE_SCHEMA_V2}",
+                k.key_id
+            )));
+        }
         let pk_bytes = decode_hex_fixed::<32>(&k.public_key_hex, "public_key_hex")?;
         push_len_prefixed(&mut out, k.key_id.as_bytes())?;
         push_len_prefixed(&mut out, k.device_id.as_bytes())?;
@@ -181,6 +270,15 @@ pub fn canonical_trust_bundle_bytes(bundle: &KeyTrustBundleV1) -> Result<Vec<u8>
         out.extend_from_slice(&k.not_after_unix.to_be_bytes());
         push_opt_u64(&mut out, k.grace_until_unix);
         push_opt_str(&mut out, k.rotated_from_key_id.as_deref())?;
+        if is_v2 {
+            let scope_len = u32::try_from(k.purpose_scopes.len()).map_err(|_| {
+                PresignError::InvalidField("purpose_scopes count exceeds u32".to_owned())
+            })?;
+            out.extend_from_slice(&scope_len.to_be_bytes());
+            for scope in &k.purpose_scopes {
+                push_len_prefixed(&mut out, scope.as_bytes())?;
+            }
+        }
     }
 
     let rev_len = u32::try_from(bundle.revocations.len())
@@ -214,6 +312,15 @@ pub fn canonical_trust_bundle_bytes(bundle: &KeyTrustBundleV1) -> Result<Vec<u8>
 }
 
 fn validate_bundle_invariants(bundle: &KeyTrustBundleV1) -> Result<(), PresignError> {
+    let is_v2 = match bundle.schema_version.as_str() {
+        TRUST_BUNDLE_SCHEMA_V1 => false,
+        TRUST_BUNDLE_SCHEMA_V2 => true,
+        other => {
+            return Err(PresignError::InvalidField(format!(
+                "unsupported trust bundle schema_version: {other}"
+            )));
+        }
+    };
     let mut seen_key_ids = HashSet::new();
     let mut seen_pubkeys = HashSet::new();
     let mut revoked_key_ids = HashSet::new();
@@ -249,6 +356,14 @@ fn validate_bundle_invariants(bundle: &KeyTrustBundleV1) -> Result<(), PresignEr
         validate_key_id(&k.device_id)?;
         if let Some(prev_id) = &k.rotated_from_key_id {
             validate_key_id(prev_id)?;
+        }
+        if is_v2 {
+            validate_canonical_purpose_scopes(&k.purpose_scopes)?;
+        } else if !k.purpose_scopes.is_empty() {
+            return Err(PresignError::InvalidField(format!(
+                "schema {TRUST_BUNDLE_SCHEMA_V1} forbids non-empty purpose_scopes on key_id={}",
+                k.key_id
+            )));
         }
         if k.not_after_unix <= k.not_before_unix {
             return Err(PresignError::InvalidTemporalWindow {
@@ -324,16 +439,26 @@ fn verify_prev_signed_by_authority(
     Ok(())
 }
 
-/// Create and sign an initial `KeyTrustBundleV1` (`bundle_epoch = 1`).
+/// Create and sign an initial trust bundle (`bundle_epoch = 1`).
+/// Emits `TRUST_BUNDLE_SCHEMA_V2` whenever any key specifies non-empty `purpose_scopes`,
+/// and `TRUST_BUNDLE_SCHEMA_V1` otherwise for 100% backward compatibility.
 pub fn init_trust_bundle(
     authority_key_id: &str,
     authority_sk: &SigningKey,
-    initial_keys: Vec<ManagedDeviceKey>,
+    mut initial_keys: Vec<ManagedDeviceKey>,
     now_unix: u64,
 ) -> Result<KeyTrustBundleV1, PresignError> {
     validate_key_id(authority_key_id)?;
+    for k in &mut initial_keys {
+        k.purpose_scopes = normalize_purpose_scopes(&k.purpose_scopes)?;
+    }
+    let schema_version = if initial_keys.iter().any(|k| !k.purpose_scopes.is_empty()) {
+        TRUST_BUNDLE_SCHEMA_V2
+    } else {
+        TRUST_BUNDLE_SCHEMA_V1
+    };
     let mut bundle = KeyTrustBundleV1 {
-        schema_version: TRUST_BUNDLE_SCHEMA_V1.to_owned(),
+        schema_version: schema_version.to_owned(),
         authority_key_id: authority_key_id.to_owned(),
         bundle_epoch: 1,
         updated_at_unix: now_unix,
@@ -359,6 +484,7 @@ pub fn rotate_device_key(
     verify_prev_signed_by_authority(prev, authority_key_id, authority_sk)?;
     validate_key_id(&new_key.key_id)?;
     validate_key_id(&new_key.device_id)?;
+    new_key.purpose_scopes = normalize_purpose_scopes(&new_key.purpose_scopes)?;
     if new_key.not_after_unix <= new_key.not_before_unix {
         return Err(PresignError::InvalidTemporalWindow {
             issued_at_unix: new_key.not_before_unix,
@@ -445,8 +571,16 @@ pub fn rotate_device_key(
     }
     active_keys.push(new_key);
 
+    let schema_version = if prev.schema_version == TRUST_BUNDLE_SCHEMA_V2
+        || active_keys.iter().any(|k| !k.purpose_scopes.is_empty())
+    {
+        TRUST_BUNDLE_SCHEMA_V2
+    } else {
+        TRUST_BUNDLE_SCHEMA_V1
+    };
+
     let mut next = KeyTrustBundleV1 {
-        schema_version: TRUST_BUNDLE_SCHEMA_V1.to_owned(),
+        schema_version: schema_version.to_owned(),
         authority_key_id: authority_key_id.to_owned(),
         bundle_epoch: next_epoch,
         updated_at_unix: now_unix,
@@ -557,8 +691,16 @@ pub fn revoke_device_key(
         }
     }
 
+    let schema_version = if prev.schema_version == TRUST_BUNDLE_SCHEMA_V2
+        || remaining.iter().any(|k| !k.purpose_scopes.is_empty())
+    {
+        TRUST_BUNDLE_SCHEMA_V2
+    } else {
+        TRUST_BUNDLE_SCHEMA_V1
+    };
+
     let mut next = KeyTrustBundleV1 {
-        schema_version: TRUST_BUNDLE_SCHEMA_V1.to_owned(),
+        schema_version: schema_version.to_owned(),
         authority_key_id: authority_key_id.to_owned(),
         bundle_epoch: next_epoch,
         updated_at_unix: now_unix,
@@ -606,11 +748,13 @@ pub fn verify_trust_bundle(
     })
 }
 
-/// Verify a `PreSignEnvelope` against a root-signed `KeyTrustBundleV1`, enforcing:
+/// Verify a `PreSignEnvelope` against a root-signed `KeyTrustBundleV1` (v1 or v2), enforcing:
 /// 1. Root authority Ed25519 signature, bundle invariants & monotonic bundle epoch
 /// 2. Offline device sync-freshness & clock-rollback Fail-Closed gate (`R1-06`)
 /// 3. Immediate rejection of revoked keys or revoked devices (`R1-05`)
 /// 4. Overlapping grace-period window enforcement for rotated keys
+/// 5. Fail-closed rejection of scoped v2 keys (`!purpose_scopes.is_empty()`), which require
+///    explicit scope verification via `verify_envelope_with_trust_bundle_scoped`
 pub fn verify_envelope_with_trust_bundle(
     bundle: &KeyTrustBundleV1,
     authority_keys: &[TrustedKey],
@@ -620,6 +764,42 @@ pub fn verify_envelope_with_trust_bundle(
     base_options: &VerifyOptions,
     offline_sync: Option<&OfflineSyncPolicy>,
 ) -> Result<VerifyReport, PresignError> {
+    verify_envelope_with_trust_bundle_scoped(
+        bundle,
+        authority_keys,
+        min_bundle_epoch,
+        envelope,
+        subject_sha256,
+        base_options,
+        offline_sync,
+        None,
+    )
+}
+
+/// Verify a `PreSignEnvelope` against a root-signed `KeyTrustBundleV1` (v1 or v2) with
+/// fail-closed `required_purpose_scope` enforcement:
+/// - When `required_purpose_scope` is `Some(req)`:
+///   - `req` itself is validated against strict ASCII `[a-z0-9._-]` (no wildcards).
+///   - If the matched key has empty `purpose_scopes` (legacy unscoped key), admission is rejected.
+///   - If `req` is not present in the matched key's `purpose_scopes`, admission is rejected.
+/// - When `required_purpose_scope` is `None`:
+///   - If the matched key has non-empty `purpose_scopes` (v2 scoped key), admission fails closed.
+///   - Only legacy unscoped keys (`purpose_scopes.is_empty()`) are accepted without a scope.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_envelope_with_trust_bundle_scoped(
+    bundle: &KeyTrustBundleV1,
+    authority_keys: &[TrustedKey],
+    min_bundle_epoch: u64,
+    envelope: &PreSignEnvelope,
+    subject_sha256: &[u8; 32],
+    base_options: &VerifyOptions,
+    offline_sync: Option<&OfflineSyncPolicy>,
+    required_purpose_scope: Option<&str>,
+) -> Result<VerifyReport, PresignError> {
+    if let Some(req_scope) = required_purpose_scope {
+        validate_purpose_scope(req_scope)?;
+    }
+
     let required_epoch = match offline_sync {
         Some(sync) => min_bundle_epoch.max(sync.last_verified_bundle_epoch),
         None => min_bundle_epoch,
@@ -710,6 +890,31 @@ pub fn verify_envelope_with_trust_bundle(
         });
     }
 
+    match required_purpose_scope {
+        Some(req_scope) => {
+            if managed.purpose_scopes.is_empty() {
+                return Err(PresignError::InvalidField(format!(
+                    "purpose_scope_denied: key_id={} is unscoped and cannot satisfy required_purpose_scope={req_scope}",
+                    managed.key_id
+                )));
+            }
+            if !managed.allows_purpose_scope(req_scope) {
+                return Err(PresignError::InvalidField(format!(
+                    "purpose_scope_denied: key_id={} scopes={:?} does not include required_purpose_scope={req_scope}",
+                    managed.key_id, managed.purpose_scopes
+                )));
+            }
+        }
+        None => {
+            if !managed.purpose_scopes.is_empty() {
+                return Err(PresignError::InvalidField(format!(
+                    "purpose_scope_required: key_id={} has purpose_scopes={:?} and key requires explicit purpose_scope verification",
+                    managed.key_id, managed.purpose_scopes
+                )));
+            }
+        }
+    }
+
     let pk_bytes = decode_hex_fixed::<32>(&managed.public_key_hex, "public_key_hex")?;
     let vk = VerifyingKey::from_bytes(&pk_bytes)
         .map_err(|_| PresignError::InvalidField("invalid managed public key".to_owned()))?;
@@ -761,20 +966,30 @@ pub fn load_trust_bundle_file(path: &Path) -> Result<KeyTrustBundleV1, PresignEr
     Ok(serde_json::from_str(&raw)?)
 }
 
-/// Atomically persist a trust bundle using CSPRNG sibling temp file + `create_new` + `O_NOFOLLOW` + `0600` (R1-11).
-pub fn save_trust_bundle_file(path: &Path, bundle: &KeyTrustBundleV1) -> Result<(), PresignError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    if !parent.as_os_str().is_empty() {
-        if let Ok(meta) = fs::symlink_metadata(parent) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(PresignError::UnsafeTarget(format!(
-                    "parent directory must be a non-symlink directory: {}",
-                    parent.display()
-                )));
-            }
-        } else {
-            fs::create_dir_all(parent)?;
+/// Atomically persist bytes to a regular non-symlink target using a CSPRNG sibling temp file,
+/// `create_new(true)`, `O_NOFOLLOW`, explicit Unix mode (`0o600`/`0o644`), parent/target
+/// non-symlink checks, `sync_all`, and `fs::rename`.
+pub fn write_atomic_regular_file(
+    path: &Path,
+    bytes: &[u8],
+    unix_mode: u32,
+) -> Result<(), PresignError> {
+    #[cfg(not(unix))]
+    let _ = unix_mode;
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Ok(meta) = fs::symlink_metadata(parent) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(PresignError::UnsafeTarget(format!(
+                "parent directory must be a non-symlink directory: {}",
+                parent.display()
+            )));
         }
+    } else {
+        fs::create_dir_all(parent)?;
     }
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -784,11 +999,12 @@ pub fn save_trust_bundle_file(path: &Path, bundle: &KeyTrustBundleV1) -> Result<
             )));
         }
     }
-    let bytes = serde_json::to_vec_pretty(bundle)?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("trust-bundle.json");
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        PresignError::UnsafeTarget(format!(
+            "target path has no valid file name: {}",
+            path.display()
+        ))
+    })?;
     let mut nonce = [0u8; 8];
     getrandom::fill(&mut nonce)
         .map_err(|e| PresignError::InvalidKey(format!("CSPRNG failure: {e}")))?;
@@ -800,21 +1016,33 @@ pub fn save_trust_bundle_file(path: &Path, bundle: &KeyTrustBundleV1) -> Result<
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    opts.mode(0o600).custom_flags(O_NOFOLLOW_FLAG);
+    opts.mode(unix_mode).custom_flags(O_NOFOLLOW_FLAG);
     let mut f = opts.open(&tmp)?;
     let write_res = (|| -> std::io::Result<()> {
         #[cfg(unix)]
-        f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        f.write_all(&bytes)?;
-        f.write_all(b"\n")?;
+        if (unix_mode & 0o077) == 0 {
+            f.set_permissions(fs::Permissions::from_mode(unix_mode))?;
+        }
+        f.write_all(bytes)?;
         f.sync_all()
     })();
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
     }
-    fs::rename(&tmp, path)?;
+    drop(f);
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
+}
+
+/// Atomically persist a trust bundle using CSPRNG sibling temp file + `create_new` + `O_NOFOLLOW` + `0600` (R1-11).
+pub fn save_trust_bundle_file(path: &Path, bundle: &KeyTrustBundleV1) -> Result<(), PresignError> {
+    let mut bytes = serde_json::to_vec_pretty(bundle)?;
+    bytes.push(b'\n');
+    write_atomic_regular_file(path, &bytes, 0o600)
 }
 
 #[cfg(test)]
@@ -854,6 +1082,7 @@ mod tests {
                     not_after_unix: now + 86_400,
                     grace_until_unix: None,
                     rotated_from_key_id: None,
+                    purpose_scopes: vec![],
                 },
                 ManagedDeviceKey {
                     key_id: pi_k1.key_id.clone(),
@@ -863,6 +1092,7 @@ mod tests {
                     not_after_unix: now + 86_400,
                     grace_until_unix: None,
                     rotated_from_key_id: None,
+                    purpose_scopes: vec![],
                 },
             ],
             now,
@@ -881,6 +1111,7 @@ mod tests {
                 not_after_unix: now + 86_400,
                 grace_until_unix: None,
                 rotated_from_key_id: None,
+                purpose_scopes: vec![],
             },
             300,
             now + 10,
@@ -1055,6 +1286,7 @@ mod tests {
                 not_after_unix: now + 86_400,
                 grace_until_unix: None,
                 rotated_from_key_id: None,
+                purpose_scopes: vec![],
             },
             300,
             now + 410,
@@ -1074,6 +1306,7 @@ mod tests {
                 not_after_unix: now + 86_400,
                 grace_until_unix: None,
                 rotated_from_key_id: None,
+                purpose_scopes: vec![],
             },
             300,
             now + 410,
@@ -1095,6 +1328,7 @@ mod tests {
                 not_after_unix: now + 86_400,
                 grace_until_unix: None,
                 rotated_from_key_id: None,
+                purpose_scopes: vec![],
             },
             300,
             now + 410,
@@ -1182,6 +1416,7 @@ mod tests {
                 not_after_unix: now + 86_400,
                 grace_until_unix: None,
                 rotated_from_key_id: None,
+                purpose_scopes: vec![],
             },
             300,
             now + 20,
@@ -1208,5 +1443,615 @@ mod tests {
                 && r.key_id.as_deref() == Some("macbook-retired-k0")
                 && r.device_id == "macbook"
         }));
+    }
+
+    #[test]
+    fn purpose_scope_validation_rejects_wildcards_uppercase_and_unsorted() {
+        for valid in [
+            "backup",
+            "log_ship",
+            "admin",
+            "proxy_mesh",
+            "exec_admission",
+            "a.b-c_0",
+        ] {
+            assert!(
+                validate_purpose_scope(valid).is_ok(),
+                "should allow {valid}"
+            );
+        }
+        for invalid in [
+            "",
+            "*",
+            "?",
+            "backup*",
+            "admin?",
+            "all",
+            "Admin",
+            "backup admin",
+            "backup/admin",
+            "backup:admin",
+            &"a".repeat(65),
+        ] {
+            assert!(
+                validate_purpose_scope(invalid).is_err(),
+                "must reject {invalid}"
+            );
+        }
+
+        let norm = normalize_purpose_scopes(&[
+            "proxy_mesh".to_owned(),
+            "backup".to_owned(),
+            "backup".to_owned(),
+            "admin".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(norm, vec!["admin", "backup", "proxy_mesh"]);
+        assert!(validate_canonical_purpose_scopes(&norm).is_ok());
+
+        // Unsorted and duplicate canonical slices must be rejected.
+        assert!(
+            validate_canonical_purpose_scopes(&["backup".to_owned(), "admin".to_owned()]).is_err()
+        );
+        assert!(
+            validate_canonical_purpose_scopes(&["backup".to_owned(), "backup".to_owned()]).is_err()
+        );
+    }
+
+    #[test]
+    fn v1_backward_compat_exact_canonical_bytes_and_legacy_json_deserialization() {
+        let now = 1_800_000_000u64;
+        let root = generate_keypair("root-auth").unwrap();
+        let dev = generate_keypair("dev-k1").unwrap();
+        let authorities = vec![make_trusted_authority(&root)];
+
+        let b1 = init_trust_bundle(
+            &root.key_id,
+            &root.signing_key,
+            vec![ManagedDeviceKey {
+                key_id: dev.key_id.clone(),
+                device_id: "node-1".to_owned(),
+                public_key_hex: encode_hex(dev.verifying_key.as_bytes()),
+                not_before_unix: now - 60,
+                not_after_unix: now + 86_400,
+                grace_until_unix: None,
+                rotated_from_key_id: None,
+                purpose_scopes: vec![],
+            }],
+            now,
+        )
+        .unwrap();
+
+        assert_eq!(b1.schema_version, TRUST_BUNDLE_SCHEMA_V1);
+
+        // Serialized JSON must omit `purpose_scopes` when empty (100% v1 wire compatibility).
+        let json = serde_json::to_string(&b1).unwrap();
+        assert!(
+            !json.contains("purpose_scopes"),
+            "empty purpose_scopes must be omitted from v1 JSON: {json}"
+        );
+
+        // Deserializing legacy v1 JSON without `purpose_scopes` verifies identically.
+        let reloaded: KeyTrustBundleV1 = serde_json::from_str(&json).unwrap();
+        assert_eq!(reloaded, b1);
+        verify_trust_bundle(&reloaded, &authorities, 1).unwrap();
+
+        // Exact v1 canonical bytes check: starts with TRUST_BUNDLE_DOMAIN_V1 and contains no trailing scope fields.
+        let canonical = canonical_trust_bundle_bytes(&reloaded).unwrap();
+        assert!(canonical.starts_with(TRUST_BUNDLE_DOMAIN_V1));
+        let mut expected = Vec::new();
+        expected.extend_from_slice(TRUST_BUNDLE_DOMAIN_V1);
+        push_len_prefixed(&mut expected, TRUST_BUNDLE_SCHEMA_V1.as_bytes()).unwrap();
+        push_len_prefixed(&mut expected, root.key_id.as_bytes()).unwrap();
+        expected.extend_from_slice(&1u64.to_be_bytes());
+        expected.extend_from_slice(&now.to_be_bytes());
+        expected.extend_from_slice(&1u32.to_be_bytes());
+        push_len_prefixed(&mut expected, dev.key_id.as_bytes()).unwrap();
+        push_len_prefixed(&mut expected, b"node-1").unwrap();
+        expected.extend_from_slice(dev.verifying_key.as_bytes());
+        expected.extend_from_slice(&(now - 60).to_be_bytes());
+        expected.extend_from_slice(&(now + 86_400).to_be_bytes());
+        expected.push(0); // grace_until_unix: None
+        expected.push(0); // rotated_from_key_id: None
+        expected.extend_from_slice(&0u32.to_be_bytes()); // revocations: 0
+        assert_eq!(canonical, expected);
+
+        // Legacy unscoped v1 key passes unscoped verify, MUST fail closed when a scope is required.
+        let subject = sha256_bytes(b"backup-archive");
+        let env = sign_payload(
+            &SignRequest {
+                subject_kind: SubjectKind::Policy,
+                subject_sha256: subject,
+                target_layers: vec![DefenseLayer::L1],
+                host_binding: None,
+                monotonic_epoch: 1,
+                issued_at_unix: now,
+                expires_at_unix: now + 3600,
+                signer_key_id: dev.key_id.clone(),
+                cosign_bundle_sha256: None,
+            },
+            &dev.signing_key,
+        )
+        .unwrap();
+        let opts = VerifyOptions {
+            trusted_keys: vec![],
+            now_unix: now + 10,
+            min_monotonic_epoch: 1,
+            expected_subject_kind: Some(SubjectKind::Policy),
+            required_layer: Some(DefenseLayer::L1),
+            host_context: None,
+            expected_cosign_bundle_sha256: None,
+        };
+        assert!(verify_envelope_with_trust_bundle(
+            &b1,
+            &authorities,
+            1,
+            &env,
+            &subject,
+            &opts,
+            None
+        )
+        .is_ok());
+        assert!(verify_envelope_with_trust_bundle_scoped(
+            &b1,
+            &authorities,
+            1,
+            &env,
+            &subject,
+            &opts,
+            None,
+            Some("backup"),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn purpose_scope_isolation_and_downgrade_stripping_attacks_rejected() {
+        let now = 1_800_000_000u64;
+        let root = generate_keypair("root-auth").unwrap();
+        let backup_kp = generate_keypair("k-backup").unwrap();
+        let admin_kp = generate_keypair("k-admin").unwrap();
+        let backup_kp2 = generate_keypair("k-backup-v2").unwrap();
+        let authorities = vec![make_trusted_authority(&root)];
+
+        let b_v2 = init_trust_bundle(
+            &root.key_id,
+            &root.signing_key,
+            vec![
+                ManagedDeviceKey {
+                    key_id: backup_kp.key_id.clone(),
+                    device_id: "storage-node".to_owned(),
+                    public_key_hex: encode_hex(backup_kp.verifying_key.as_bytes()),
+                    not_before_unix: now - 60,
+                    not_after_unix: now + 86_400,
+                    grace_until_unix: None,
+                    rotated_from_key_id: None,
+                    // Unsorted + duplicate input is normalized canonically on init.
+                    purpose_scopes: vec![
+                        "log_ship".to_owned(),
+                        "backup".to_owned(),
+                        "backup".to_owned(),
+                    ],
+                },
+                ManagedDeviceKey {
+                    key_id: admin_kp.key_id.clone(),
+                    device_id: "control-node".to_owned(),
+                    public_key_hex: encode_hex(admin_kp.verifying_key.as_bytes()),
+                    not_before_unix: now - 60,
+                    not_after_unix: now + 86_400,
+                    grace_until_unix: None,
+                    rotated_from_key_id: None,
+                    purpose_scopes: vec!["admin".to_owned()],
+                },
+            ],
+            now,
+        )
+        .unwrap();
+
+        assert_eq!(b_v2.schema_version, TRUST_BUNDLE_SCHEMA_V2);
+        assert_eq!(
+            b_v2.active_keys[0].purpose_scopes,
+            vec!["backup", "log_ship"]
+        );
+        verify_trust_bundle(&b_v2, &authorities, 1).unwrap();
+
+        let subject = sha256_bytes(b"op-payload");
+        let env_backup = sign_payload(
+            &SignRequest {
+                subject_kind: SubjectKind::Policy,
+                subject_sha256: subject,
+                target_layers: vec![DefenseLayer::L1],
+                host_binding: None,
+                monotonic_epoch: 1,
+                issued_at_unix: now,
+                expires_at_unix: now + 3600,
+                signer_key_id: backup_kp.key_id.clone(),
+                cosign_bundle_sha256: None,
+            },
+            &backup_kp.signing_key,
+        )
+        .unwrap();
+        let env_admin = sign_payload(
+            &SignRequest {
+                subject_kind: SubjectKind::Policy,
+                subject_sha256: subject,
+                target_layers: vec![DefenseLayer::L1],
+                host_binding: None,
+                monotonic_epoch: 1,
+                issued_at_unix: now,
+                expires_at_unix: now + 3600,
+                signer_key_id: admin_kp.key_id.clone(),
+                cosign_bundle_sha256: None,
+            },
+            &admin_kp.signing_key,
+        )
+        .unwrap();
+        let opts = VerifyOptions {
+            trusted_keys: vec![],
+            now_unix: now + 10,
+            min_monotonic_epoch: 1,
+            expected_subject_kind: Some(SubjectKind::Policy),
+            required_layer: Some(DefenseLayer::L1),
+            host_context: None,
+            expected_cosign_bundle_sha256: None,
+        };
+
+        // Scope isolation: backup key allowed for backup & log_ship, rejected for admin.
+        assert!(verify_envelope_with_trust_bundle_scoped(
+            &b_v2,
+            &authorities,
+            1,
+            &env_backup,
+            &subject,
+            &opts,
+            None,
+            Some("backup")
+        )
+        .is_ok());
+        assert!(verify_envelope_with_trust_bundle_scoped(
+            &b_v2,
+            &authorities,
+            1,
+            &env_backup,
+            &subject,
+            &opts,
+            None,
+            Some("log_ship")
+        )
+        .is_ok());
+        assert!(verify_envelope_with_trust_bundle_scoped(
+            &b_v2,
+            &authorities,
+            1,
+            &env_backup,
+            &subject,
+            &opts,
+            None,
+            Some("admin")
+        )
+        .is_err());
+
+        // Admin key allowed for admin, rejected for backup or wildcard.
+        assert!(verify_envelope_with_trust_bundle_scoped(
+            &b_v2,
+            &authorities,
+            1,
+            &env_admin,
+            &subject,
+            &opts,
+            None,
+            Some("admin")
+        )
+        .is_ok());
+        assert!(verify_envelope_with_trust_bundle_scoped(
+            &b_v2,
+            &authorities,
+            1,
+            &env_admin,
+            &subject,
+            &opts,
+            None,
+            Some("backup")
+        )
+        .is_err());
+        assert!(verify_envelope_with_trust_bundle_scoped(
+            &b_v2,
+            &authorities,
+            1,
+            &env_admin,
+            &subject,
+            &opts,
+            None,
+            Some("*")
+        )
+        .is_err());
+
+        // Attack 1: Strip purpose_scopes while keeping v2 -> signature MUST fail.
+        let mut stripped_v2 = b_v2.clone();
+        stripped_v2.active_keys[0].purpose_scopes.clear();
+        assert!(matches!(
+            verify_trust_bundle(&stripped_v2, &authorities, 1),
+            Err(PresignError::SignatureInvalid)
+        ));
+
+        // Attack 2: Strip purpose_scopes AND downgrade schema_version v2 -> v1 -> signature MUST fail.
+        let mut downgraded_v1 = b_v2.clone();
+        downgraded_v1.schema_version = TRUST_BUNDLE_SCHEMA_V1.to_owned();
+        for k in &mut downgraded_v1.active_keys {
+            k.purpose_scopes.clear();
+        }
+        assert!(matches!(
+            verify_trust_bundle(&downgraded_v1, &authorities, 1),
+            Err(PresignError::SignatureInvalid)
+        ));
+
+        // Attack 3: Expand backup key's scopes to include admin -> signature MUST fail.
+        let mut escalated = b_v2.clone();
+        escalated.active_keys[0].purpose_scopes = vec![
+            "admin".to_owned(),
+            "backup".to_owned(),
+            "log_ship".to_owned(),
+        ];
+        assert!(matches!(
+            verify_trust_bundle(&escalated, &authorities, 1),
+            Err(PresignError::SignatureInvalid)
+        ));
+
+        // Attack 4: Inject scopes into a v1 bundle without upgrading schema -> invariant MUST fail.
+        let mut bad_v1 = init_trust_bundle(
+            &root.key_id,
+            &root.signing_key,
+            vec![ManagedDeviceKey {
+                key_id: backup_kp.key_id.clone(),
+                device_id: "storage-node".to_owned(),
+                public_key_hex: encode_hex(backup_kp.verifying_key.as_bytes()),
+                not_before_unix: now - 60,
+                not_after_unix: now + 86_400,
+                grace_until_unix: None,
+                rotated_from_key_id: None,
+                purpose_scopes: vec![],
+            }],
+            now,
+        )
+        .unwrap();
+        bad_v1.active_keys[0].purpose_scopes = vec!["backup".to_owned()];
+        assert!(verify_trust_bundle(&bad_v1, &authorities, 1).is_err());
+
+        // Attack 5: Upgrade v1 bundle schema_version to v2 without re-signing -> signature MUST fail.
+        let mut forged_upgrade = init_trust_bundle(
+            &root.key_id,
+            &root.signing_key,
+            vec![ManagedDeviceKey {
+                key_id: backup_kp.key_id.clone(),
+                device_id: "storage-node".to_owned(),
+                public_key_hex: encode_hex(backup_kp.verifying_key.as_bytes()),
+                not_before_unix: now - 60,
+                not_after_unix: now + 86_400,
+                grace_until_unix: None,
+                rotated_from_key_id: None,
+                purpose_scopes: vec![],
+            }],
+            now,
+        )
+        .unwrap();
+        forged_upgrade.schema_version = TRUST_BUNDLE_SCHEMA_V2.to_owned();
+        assert!(matches!(
+            verify_trust_bundle(&forged_upgrade, &authorities, 1),
+            Err(PresignError::SignatureInvalid)
+        ));
+
+        // Rotation preserves v2 schema and enforces new scopes cleanly.
+        let b_rot = rotate_device_key(
+            &b_v2,
+            &root.key_id,
+            &root.signing_key,
+            ManagedDeviceKey {
+                key_id: backup_kp2.key_id.clone(),
+                device_id: "storage-node".to_owned(),
+                public_key_hex: encode_hex(backup_kp2.verifying_key.as_bytes()),
+                not_before_unix: now + 5,
+                not_after_unix: now + 86_400,
+                grace_until_unix: None,
+                rotated_from_key_id: None,
+                purpose_scopes: vec!["exec_admission".to_owned()],
+            },
+            300,
+            now + 5,
+        )
+        .unwrap();
+        assert_eq!(b_rot.schema_version, TRUST_BUNDLE_SCHEMA_V2);
+        let env_rot = sign_payload(
+            &SignRequest {
+                subject_kind: SubjectKind::Policy,
+                subject_sha256: subject,
+                target_layers: vec![DefenseLayer::L1],
+                host_binding: None,
+                monotonic_epoch: 2,
+                issued_at_unix: now + 5,
+                expires_at_unix: now + 3605,
+                signer_key_id: backup_kp2.key_id.clone(),
+                cosign_bundle_sha256: None,
+            },
+            &backup_kp2.signing_key,
+        )
+        .unwrap();
+        assert!(verify_envelope_with_trust_bundle_scoped(
+            &b_rot,
+            &authorities,
+            2,
+            &env_rot,
+            &subject,
+            &opts,
+            None,
+            Some("exec_admission")
+        )
+        .is_ok());
+        assert!(verify_envelope_with_trust_bundle_scoped(
+            &b_rot,
+            &authorities,
+            2,
+            &env_rot,
+            &subject,
+            &opts,
+            None,
+            Some("backup")
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn scoped_v2_key_fails_closed_when_required_purpose_scope_is_none() {
+        let now = 1_800_000_000u64;
+        let root = generate_keypair("root-auth").unwrap();
+        let scoped_kp = generate_keypair("k-backup-only").unwrap();
+        let legacy_kp = generate_keypair("k-legacy-v1").unwrap();
+        let authorities = vec![make_trusted_authority(&root)];
+
+        let b_v2 = init_trust_bundle(
+            &root.key_id,
+            &root.signing_key,
+            vec![ManagedDeviceKey {
+                key_id: scoped_kp.key_id.clone(),
+                device_id: "storage-node".to_owned(),
+                public_key_hex: encode_hex(scoped_kp.verifying_key.as_bytes()),
+                not_before_unix: now - 60,
+                not_after_unix: now + 86_400,
+                grace_until_unix: None,
+                rotated_from_key_id: None,
+                purpose_scopes: vec!["backup".to_owned()],
+            }],
+            now,
+        )
+        .unwrap();
+        assert_eq!(b_v2.schema_version, TRUST_BUNDLE_SCHEMA_V2);
+
+        let b_v1 = init_trust_bundle(
+            &root.key_id,
+            &root.signing_key,
+            vec![ManagedDeviceKey {
+                key_id: legacy_kp.key_id.clone(),
+                device_id: "legacy-node".to_owned(),
+                public_key_hex: encode_hex(legacy_kp.verifying_key.as_bytes()),
+                not_before_unix: now - 60,
+                not_after_unix: now + 86_400,
+                grace_until_unix: None,
+                rotated_from_key_id: None,
+                purpose_scopes: vec![],
+            }],
+            now,
+        )
+        .unwrap();
+        assert_eq!(b_v1.schema_version, TRUST_BUNDLE_SCHEMA_V1);
+
+        let subject = sha256_bytes(b"backup-payload-r1-01");
+        let env_scoped = sign_payload(
+            &SignRequest {
+                subject_kind: SubjectKind::Policy,
+                subject_sha256: subject,
+                target_layers: vec![DefenseLayer::L1],
+                host_binding: None,
+                monotonic_epoch: 1,
+                issued_at_unix: now,
+                expires_at_unix: now + 3600,
+                signer_key_id: scoped_kp.key_id.clone(),
+                cosign_bundle_sha256: None,
+            },
+            &scoped_kp.signing_key,
+        )
+        .unwrap();
+        let env_legacy = sign_payload(
+            &SignRequest {
+                subject_kind: SubjectKind::Policy,
+                subject_sha256: subject,
+                target_layers: vec![DefenseLayer::L1],
+                host_binding: None,
+                monotonic_epoch: 1,
+                issued_at_unix: now,
+                expires_at_unix: now + 3600,
+                signer_key_id: legacy_kp.key_id.clone(),
+                cosign_bundle_sha256: None,
+            },
+            &legacy_kp.signing_key,
+        )
+        .unwrap();
+        let opts = VerifyOptions {
+            trusted_keys: vec![],
+            now_unix: now + 10,
+            min_monotonic_epoch: 1,
+            expected_subject_kind: Some(SubjectKind::Policy),
+            required_layer: Some(DefenseLayer::L1),
+            host_context: None,
+            expected_cosign_bundle_sha256: None,
+        };
+
+        // R1-01: Calling verify_envelope_with_trust_bundle (required_purpose_scope = None)
+        // MUST reject an envelope signed by a v2 scoped key.
+        let err = verify_envelope_with_trust_bundle(
+            &b_v2,
+            &authorities,
+            1,
+            &env_scoped,
+            &subject,
+            &opts,
+            None,
+        )
+        .unwrap_err();
+        match err {
+            PresignError::InvalidField(msg) => {
+                assert!(
+                    msg.contains("requires explicit purpose_scope verification"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected InvalidField for omitted purpose_scope, got {other:?}"),
+        }
+
+        // Direct scoped call with None also fails closed; explicit matching scope passes.
+        assert!(verify_envelope_with_trust_bundle_scoped(
+            &b_v2,
+            &authorities,
+            1,
+            &env_scoped,
+            &subject,
+            &opts,
+            None,
+            None,
+        )
+        .is_err());
+        assert!(verify_envelope_with_trust_bundle_scoped(
+            &b_v2,
+            &authorities,
+            1,
+            &env_scoped,
+            &subject,
+            &opts,
+            None,
+            Some("backup"),
+        )
+        .is_ok());
+
+        // Legacy unscoped v1 key still passes when required_purpose_scope is None,
+        // and still fails closed when required_purpose_scope is Some(_).
+        assert!(verify_envelope_with_trust_bundle(
+            &b_v1,
+            &authorities,
+            1,
+            &env_legacy,
+            &subject,
+            &opts,
+            None,
+        )
+        .is_ok());
+        assert!(verify_envelope_with_trust_bundle_scoped(
+            &b_v1,
+            &authorities,
+            1,
+            &env_legacy,
+            &subject,
+            &opts,
+            None,
+            Some("backup"),
+        )
+        .is_err());
     }
 }
