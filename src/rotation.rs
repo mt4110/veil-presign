@@ -36,28 +36,89 @@ pub const MAX_TRUST_BUNDLE_BYTES: u64 = 1024 * 1024;
 pub const MAX_PURPOSE_SCOPE_LEN: usize = 64;
 pub const MAX_PURPOSE_SCOPES_PER_KEY: usize = 32;
 
+/// Pure byte-slice equality helper avoiding `memcmp` indirection in formal verification.
+#[inline]
+pub fn scope_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Pure lexicographical strict-less-than check (`prev < next`) on raw ASCII/byte slices.
+#[inline]
+pub fn is_strictly_ascending_scope_bytes(prev: &[u8], next: &[u8]) -> bool {
+    let min_len = if prev.len() < next.len() {
+        prev.len()
+    } else {
+        next.len()
+    };
+    let mut i = 0;
+    while i < min_len {
+        if prev[i] != next[i] {
+            return prev[i] < next[i];
+        }
+        i += 1;
+    }
+    prev.len() < next.len()
+}
+
+/// Allowed byte class `[a-z0-9._-]` for a key purpose scope (no wildcards `*`/`?`, no uppercase).
+#[inline]
+pub const fn is_valid_purpose_scope_byte(b: u8) -> bool {
+    matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-')
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PurposeScopeValidationError {
+    EmptyOrTooLong,
+    ReservedAll,
+    DisallowedCharacter,
+}
+
+/// Pure byte-level validator for a single `purpose_scope` identifier (`1..=64` bytes,
+/// strict `[a-z0-9._-]`, rejecting wildcards `*`/`?` and reserved blanket name `all`).
+pub fn validate_purpose_scope_bytes(scope: &[u8]) -> Result<(), PurposeScopeValidationError> {
+    if scope.is_empty() || scope.len() > MAX_PURPOSE_SCOPE_LEN {
+        return Err(PurposeScopeValidationError::EmptyOrTooLong);
+    }
+    if scope.len() == 3 && scope[0] == b'a' && scope[1] == b'l' && scope[2] == b'l' {
+        return Err(PurposeScopeValidationError::ReservedAll);
+    }
+    let mut i = 0;
+    while i < scope.len() {
+        if !is_valid_purpose_scope_byte(scope[i]) {
+            return Err(PurposeScopeValidationError::DisallowedCharacter);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 /// Validate a single key purpose scope identifier (strict ASCII `[a-z0-9._-]`, 1..=64 bytes,
 /// rejecting wildcards `*`/`?` and reserved blanket name `all`).
 pub fn validate_purpose_scope(scope: &str) -> Result<(), PresignError> {
-    if scope.is_empty() || scope.len() > MAX_PURPOSE_SCOPE_LEN {
-        return Err(PresignError::InvalidField(format!(
-            "purpose_scope must be 1..={MAX_PURPOSE_SCOPE_LEN} bytes"
-        )));
-    }
-    if scope == "all" {
-        return Err(PresignError::InvalidField(
+    match validate_purpose_scope_bytes(scope.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(PurposeScopeValidationError::EmptyOrTooLong) => Err(PresignError::InvalidField(
+            format!("purpose_scope must be 1..={MAX_PURPOSE_SCOPE_LEN} bytes"),
+        )),
+        Err(PurposeScopeValidationError::ReservedAll) => Err(PresignError::InvalidField(
             "purpose_scope must not be wildcard/blanket 'all'".to_owned(),
-        ));
+        )),
+        Err(PurposeScopeValidationError::DisallowedCharacter) => Err(PresignError::InvalidField(
+            format!(
+                "purpose_scope '{scope}' contains disallowed characters (allowed: [a-z0-9._-], no wildcards)"
+            ),
+        )),
     }
-    if !scope
-        .bytes()
-        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
-    {
-        return Err(PresignError::InvalidField(format!(
-            "purpose_scope '{scope}' contains disallowed characters (allowed: [a-z0-9._-], no wildcards)"
-        )));
-    }
-    Ok(())
 }
 
 /// Validate, sort, and deduplicate a list of purpose scopes into canonical order.
@@ -77,26 +138,288 @@ pub fn normalize_purpose_scopes(scopes: &[String]) -> Result<Vec<String>, Presig
     Ok(normalized)
 }
 
-/// Fail-closed check that `purpose_scopes` are all valid, bounded, strictly sorted, and deduplicated.
-pub fn validate_canonical_purpose_scopes(scopes: &[String]) -> Result<(), PresignError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanonicalPurposeScopesError {
+    TooManyScopes,
+    InvalidScope(PurposeScopeValidationError),
+    NotStrictlySortedAndDeduplicated,
+}
+
+/// Pure byte-slice check that `purpose_scopes` are all valid, bounded, strictly sorted, and deduplicated.
+pub fn validate_canonical_purpose_scopes_bytes<S: AsRef<[u8]>>(
+    scopes: &[S],
+) -> Result<(), CanonicalPurposeScopesError> {
     if scopes.len() > MAX_PURPOSE_SCOPES_PER_KEY {
-        return Err(PresignError::InvalidField(format!(
-            "purpose_scopes count exceeds maximum of {MAX_PURPOSE_SCOPES_PER_KEY}"
-        )));
+        return Err(CanonicalPurposeScopesError::TooManyScopes);
     }
-    let mut prev: Option<&str> = None;
-    for s in scopes {
-        validate_purpose_scope(s)?;
-        if let Some(p) = prev {
-            if s.as_str() <= p {
-                return Err(PresignError::InvalidField(
-                    "purpose_scopes must be strictly sorted and deduplicated".to_owned(),
-                ));
+    let mut i = 0;
+    while i < scopes.len() {
+        let cur = scopes[i].as_ref();
+        if let Err(e) = validate_purpose_scope_bytes(cur) {
+            return Err(CanonicalPurposeScopesError::InvalidScope(e));
+        }
+        if i > 0 {
+            let prev = scopes[i - 1].as_ref();
+            if !is_strictly_ascending_scope_bytes(prev, cur) {
+                return Err(CanonicalPurposeScopesError::NotStrictlySortedAndDeduplicated);
             }
         }
-        prev = Some(s.as_str());
+        i += 1;
     }
     Ok(())
+}
+
+/// Fail-closed check that `purpose_scopes` are all valid, bounded, strictly sorted, and deduplicated.
+pub fn validate_canonical_purpose_scopes(scopes: &[String]) -> Result<(), PresignError> {
+    match validate_canonical_purpose_scopes_bytes(scopes) {
+        Ok(()) => Ok(()),
+        Err(CanonicalPurposeScopesError::TooManyScopes) => Err(PresignError::InvalidField(
+            format!("purpose_scopes count exceeds maximum of {MAX_PURPOSE_SCOPES_PER_KEY}"),
+        )),
+        Err(CanonicalPurposeScopesError::InvalidScope(_)) => {
+            for s in scopes {
+                validate_purpose_scope(s)?;
+            }
+            Err(PresignError::InvalidField(
+                "invalid purpose_scope".to_owned(),
+            ))
+        }
+        Err(CanonicalPurposeScopesError::NotStrictlySortedAndDeduplicated) => {
+            Err(PresignError::InvalidField(
+                "purpose_scopes must be strictly sorted and deduplicated".to_owned(),
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustBundleSchemaVersion {
+    V1,
+    V2,
+}
+
+impl TrustBundleSchemaVersion {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V1 => TRUST_BUNDLE_SCHEMA_V1,
+            Self::V2 => TRUST_BUNDLE_SCHEMA_V2,
+        }
+    }
+
+    #[inline]
+    pub const fn domain_prefix(self) -> &'static [u8] {
+        match self {
+            Self::V1 => TRUST_BUNDLE_DOMAIN_V1,
+            Self::V2 => TRUST_BUNDLE_DOMAIN_V2,
+        }
+    }
+}
+
+/// Parse trust bundle `schema_version` bytes without heap allocation.
+pub fn parse_trust_bundle_schema_bytes(schema_bytes: &[u8]) -> Option<TrustBundleSchemaVersion> {
+    if scope_bytes_eq(schema_bytes, TRUST_BUNDLE_SCHEMA_V1.as_bytes()) {
+        Some(TrustBundleSchemaVersion::V1)
+    } else if scope_bytes_eq(schema_bytes, TRUST_BUNDLE_SCHEMA_V2.as_bytes()) {
+        Some(TrustBundleSchemaVersion::V2)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaScopeCompatError {
+    V1ForbidsPurposeScopes,
+    InvalidCanonicalScopes(CanonicalPurposeScopesError),
+}
+
+/// Enforce schema v1 vs v2 compatibility on a key's `purpose_scopes`:
+/// - Schema v1 forbids any non-empty `purpose_scopes`.
+/// - Schema v2 requires strictly canonical (valid, bounded, sorted, deduplicated) `purpose_scopes`.
+pub fn validate_schema_purpose_scopes_bytes<S: AsRef<[u8]>>(
+    schema: TrustBundleSchemaVersion,
+    key_purpose_scopes: &[S],
+) -> Result<(), SchemaScopeCompatError> {
+    match schema {
+        TrustBundleSchemaVersion::V1 => {
+            if !key_purpose_scopes.is_empty() {
+                return Err(SchemaScopeCompatError::V1ForbidsPurposeScopes);
+            }
+            Ok(())
+        }
+        TrustBundleSchemaVersion::V2 => validate_canonical_purpose_scopes_bytes(key_purpose_scopes)
+            .map_err(SchemaScopeCompatError::InvalidCanonicalScopes),
+    }
+}
+
+/// Monotonic trust-bundle schema selector across `init`, `rotate`, and `revoke`:
+/// - Never downgrades an existing `V2` bundle back to `V1`, even if all scoped keys are retired.
+/// - Upgrades `None` / `V1` to `V2` whenever any active key carries non-empty `purpose_scopes`.
+#[inline]
+pub const fn select_next_trust_bundle_schema(
+    prev_schema: Option<TrustBundleSchemaVersion>,
+    any_key_has_purpose_scopes: bool,
+) -> TrustBundleSchemaVersion {
+    match prev_schema {
+        Some(TrustBundleSchemaVersion::V2) => TrustBundleSchemaVersion::V2,
+        Some(TrustBundleSchemaVersion::V1) | None => {
+            if any_key_has_purpose_scopes {
+                TrustBundleSchemaVersion::V2
+            } else {
+                TrustBundleSchemaVersion::V1
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PurposeScopeGateDenial {
+    InvalidRequiredScope(PurposeScopeValidationError),
+    TooManyKeyScopes,
+    InvalidKeyScope(PurposeScopeValidationError),
+    PurposeScopeRequiredForScopedKey,
+    UnscopedKeyCannotSatisfyRequiredScope,
+    PurposeScopeNotGranted,
+}
+
+/// Pure fail-closed scoped-key admission gate:
+/// - Rejects any invalid `required_purpose_scope` (`""`, `"all"`, wildcards `*`/`?`, uppercase, >64B)
+///   and any invalid/excessive scope entry on the key itself.
+/// - When `required_purpose_scope` is `None`, any scoped key (`!key_purpose_scopes.is_empty()`)
+///   MUST fail closed (`PurposeScopeRequiredForScopedKey`).
+/// - When `required_purpose_scope` is `Some(req)`, unscoped keys (`key_purpose_scopes.is_empty()`)
+///   and keys missing `req` MUST fail closed.
+pub fn verify_purpose_scope_gate_bytes<S: AsRef<[u8]>>(
+    key_purpose_scopes: &[S],
+    required_purpose_scope: Option<&[u8]>,
+) -> Result<(), PurposeScopeGateDenial> {
+    if let Some(req) = required_purpose_scope {
+        if let Err(e) = validate_purpose_scope_bytes(req) {
+            return Err(PurposeScopeGateDenial::InvalidRequiredScope(e));
+        }
+    }
+    if key_purpose_scopes.len() > MAX_PURPOSE_SCOPES_PER_KEY {
+        return Err(PurposeScopeGateDenial::TooManyKeyScopes);
+    }
+    let mut k = 0;
+    while k < key_purpose_scopes.len() {
+        if let Err(e) = validate_purpose_scope_bytes(key_purpose_scopes[k].as_ref()) {
+            return Err(PurposeScopeGateDenial::InvalidKeyScope(e));
+        }
+        k += 1;
+    }
+    match required_purpose_scope {
+        None => {
+            if !key_purpose_scopes.is_empty() {
+                return Err(PurposeScopeGateDenial::PurposeScopeRequiredForScopedKey);
+            }
+            Ok(())
+        }
+        Some(req) => {
+            if key_purpose_scopes.is_empty() {
+                return Err(PurposeScopeGateDenial::UnscopedKeyCannotSatisfyRequiredScope);
+            }
+            let mut i = 0;
+            while i < key_purpose_scopes.len() {
+                if scope_bytes_eq(key_purpose_scopes[i].as_ref(), req) {
+                    return Ok(());
+                }
+                i += 1;
+            }
+            Err(PurposeScopeGateDenial::PurposeScopeNotGranted)
+        }
+    }
+}
+
+/// Effective expiry timestamp (`min(not_after_unix, grace_until_unix)` when grace is set).
+#[inline]
+pub fn compute_effective_expiry_unix(not_after_unix: u64, grace_until_unix: Option<u64>) -> u64 {
+    match grace_until_unix {
+        Some(grace) => not_after_unix.min(grace),
+        None => not_after_unix,
+    }
+}
+
+/// Compute the bounded grace expiry assigned to a previously active key on the same device during
+/// rotation. Never extends expiry beyond `not_after_unix` or any existing `grace_until_unix`, and
+/// returns `None` when `grace_secs == 0` or the key has already reached expiry at `rotate_now_unix`.
+pub fn compute_rotated_grace_until_unix(
+    not_after_unix: u64,
+    existing_grace_until_unix: Option<u64>,
+    rotate_now_unix: u64,
+    grace_secs: u64,
+) -> Option<u64> {
+    if grace_secs == 0 {
+        return None;
+    }
+    if compute_effective_expiry_unix(not_after_unix, existing_grace_until_unix) <= rotate_now_unix {
+        return None;
+    }
+    let grace_deadline = rotate_now_unix.saturating_add(grace_secs);
+    let bounded_grace = match existing_grace_until_unix {
+        Some(g) => g.min(grace_deadline),
+        None => grace_deadline,
+    }
+    .min(not_after_unix);
+    if bounded_grace > rotate_now_unix {
+        Some(bounded_grace)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyTemporalDenial {
+    InvalidWindow {
+        not_before_unix: u64,
+        not_after_unix: u64,
+    },
+    NotYetValid {
+        now_unix: u64,
+        not_before_unix: u64,
+    },
+    Expired {
+        now_unix: u64,
+        effective_expiry_unix: u64,
+    },
+}
+
+/// Pure fail-closed temporal & grace-period validity gate for a managed device key.
+pub fn check_managed_key_temporal_window(
+    now_unix: u64,
+    not_before_unix: u64,
+    not_after_unix: u64,
+    grace_until_unix: Option<u64>,
+) -> Result<u64, KeyTemporalDenial> {
+    if not_after_unix <= not_before_unix {
+        return Err(KeyTemporalDenial::InvalidWindow {
+            not_before_unix,
+            not_after_unix,
+        });
+    }
+    if now_unix < not_before_unix {
+        return Err(KeyTemporalDenial::NotYetValid {
+            now_unix,
+            not_before_unix,
+        });
+    }
+    let effective_exp = compute_effective_expiry_unix(not_after_unix, grace_until_unix);
+    if now_unix >= effective_exp {
+        return Err(KeyTemporalDenial::Expired {
+            now_unix,
+            effective_expiry_unix: effective_exp,
+        });
+    }
+    Ok(effective_exp)
+}
+
+/// Strictly advance `bundle_epoch` by 1 without wrapping (`prev_epoch >= 1`, fails closed on `0` or `u64::MAX`).
+#[inline]
+pub fn advance_bundle_epoch(prev_epoch: u64) -> Result<u64, &'static str> {
+    if prev_epoch == 0 {
+        return Err("bundle_epoch must be >= 1");
+    }
+    prev_epoch.checked_add(1).ok_or("bundle_epoch overflow")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,14 +447,12 @@ pub struct ManagedDeviceKey {
 
 impl ManagedDeviceKey {
     pub fn effective_expiry_unix(&self) -> u64 {
-        match self.grace_until_unix {
-            Some(grace) => self.not_after_unix.min(grace),
-            None => self.not_after_unix,
-        }
+        compute_effective_expiry_unix(self.not_after_unix, self.grace_until_unix)
     }
 
     pub fn allows_purpose_scope(&self, required_scope: &str) -> bool {
-        !self.purpose_scopes.is_empty() && self.purpose_scopes.iter().any(|s| s == required_scope)
+        verify_purpose_scope_gate_bytes(&self.purpose_scopes, Some(required_scope.as_bytes()))
+            .is_ok()
     }
 }
 
@@ -168,6 +489,181 @@ pub struct OfflineSyncPolicy {
     pub last_sync_unix: Option<u64>,
     pub last_verified_bundle_epoch: u64,
     pub sync_required: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundleEpochDenial {
+    Rollback { actual: u64, required_min: u64 },
+    ZeroEpoch,
+}
+
+/// Effective minimum bundle epoch combining caller `min_bundle_epoch` and pinned offline state.
+#[inline]
+pub fn effective_min_bundle_epoch(
+    min_bundle_epoch: u64,
+    offline_sync: Option<&OfflineSyncPolicy>,
+) -> u64 {
+    match offline_sync {
+        Some(sync) => min_bundle_epoch.max(sync.last_verified_bundle_epoch),
+        None => min_bundle_epoch,
+    }
+}
+
+/// Pure fail-closed bundle epoch monotonicity gate (`bundle_epoch >= 1` and `>= max(min, last_verified)`).
+pub fn check_bundle_epoch_monotonic(
+    bundle_epoch: u64,
+    min_bundle_epoch: u64,
+    offline_sync: Option<&OfflineSyncPolicy>,
+) -> Result<u64, BundleEpochDenial> {
+    let required_min = effective_min_bundle_epoch(min_bundle_epoch, offline_sync);
+    if bundle_epoch < required_min {
+        return Err(BundleEpochDenial::Rollback {
+            actual: bundle_epoch,
+            required_min,
+        });
+    }
+    if bundle_epoch == 0 {
+        return Err(BundleEpochDenial::ZeroEpoch);
+    }
+    Ok(required_min)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfflineSyncGateDenial {
+    BundleClockRollback {
+        now_unix: u64,
+        bundle_updated_at_unix: u64,
+    },
+    SyncRequired,
+    ZeroLastSyncUnix,
+    OfflineClockRollback {
+        last_sync_unix: u64,
+        now_unix: u64,
+    },
+    MissingLastSyncUnix,
+    Stale {
+        elapsed_secs: u64,
+        max_staleness_secs: u64,
+    },
+}
+
+/// Pure fail-closed clock-rollback and offline-staleness verification gate.
+pub fn check_offline_sync_gate(
+    now_unix: u64,
+    bundle_updated_at_unix: u64,
+    offline_sync: Option<&OfflineSyncPolicy>,
+) -> Result<(), OfflineSyncGateDenial> {
+    if now_unix < bundle_updated_at_unix {
+        return Err(OfflineSyncGateDenial::BundleClockRollback {
+            now_unix,
+            bundle_updated_at_unix,
+        });
+    }
+    if let Some(sync) = offline_sync {
+        if sync.sync_required {
+            return Err(OfflineSyncGateDenial::SyncRequired);
+        }
+        if let Some(last_sync) = sync.last_sync_unix {
+            if last_sync == 0 {
+                return Err(OfflineSyncGateDenial::ZeroLastSyncUnix);
+            }
+            if last_sync > now_unix {
+                return Err(OfflineSyncGateDenial::OfflineClockRollback {
+                    last_sync_unix: last_sync,
+                    now_unix,
+                });
+            }
+        }
+        if let Some(max_stale) = sync.max_offline_staleness_secs {
+            let Some(last_sync) = sync.last_sync_unix else {
+                return Err(OfflineSyncGateDenial::MissingLastSyncUnix);
+            };
+            let elapsed = now_unix - last_sync;
+            if elapsed > max_stale {
+                return Err(OfflineSyncGateDenial::Stale {
+                    elapsed_secs: elapsed,
+                    max_staleness_secs: max_stale,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevocationEntryBytes<'a> {
+    pub scope: RevocationScope,
+    pub key_id: Option<&'a [u8]>,
+    pub device_id: &'a [u8],
+}
+
+pub trait RevocationRecordView {
+    fn scope(&self) -> RevocationScope;
+    fn key_id_bytes(&self) -> Option<&[u8]>;
+    fn device_id_bytes(&self) -> &[u8];
+}
+
+impl RevocationRecordView for DeviceRevocationEntry {
+    fn scope(&self) -> RevocationScope {
+        self.scope
+    }
+    fn key_id_bytes(&self) -> Option<&[u8]> {
+        self.key_id.as_deref().map(str::as_bytes)
+    }
+    fn device_id_bytes(&self) -> &[u8] {
+        self.device_id.as_bytes()
+    }
+}
+
+impl RevocationRecordView for RevocationEntryBytes<'_> {
+    fn scope(&self) -> RevocationScope {
+        self.scope
+    }
+    fn key_id_bytes(&self) -> Option<&[u8]> {
+        self.key_id
+    }
+    fn device_id_bytes(&self) -> &[u8] {
+        self.device_id
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevocationPrecedenceDenial {
+    KeyRevoked { index: usize },
+    DeviceRevoked { index: usize },
+}
+
+/// Pure fail-closed revocation precedence check:
+/// 1. Key-level match (`entry.key_id == Some(signer_key_id)`) always takes highest precedence,
+///    even before active-key lookup (`matched_device_id == None`).
+/// 2. Device-level match (`entry.scope == RevocationScope::Device && entry.device_id == dev`)
+///    rejects every key belonging to that device regardless of remaining grace/expiry.
+pub fn check_revocation_precedence_bytes<R: RevocationRecordView>(
+    revocations: &[R],
+    signer_key_id: &[u8],
+    matched_device_id: Option<&[u8]>,
+) -> Result<(), RevocationPrecedenceDenial> {
+    let mut i = 0;
+    while i < revocations.len() {
+        if let Some(rkid) = revocations[i].key_id_bytes() {
+            if scope_bytes_eq(rkid, signer_key_id) {
+                return Err(RevocationPrecedenceDenial::KeyRevoked { index: i });
+            }
+        }
+        i += 1;
+    }
+    if let Some(dev_id) = matched_device_id {
+        let mut j = 0;
+        while j < revocations.len() {
+            if revocations[j].scope() == RevocationScope::Device
+                && scope_bytes_eq(revocations[j].device_id_bytes(), dev_id)
+            {
+                return Err(RevocationPrecedenceDenial::DeviceRevoked { index: j });
+            }
+            j += 1;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,15 +715,13 @@ fn push_opt_u64(buf: &mut Vec<u8>, opt: Option<u64>) {
 ///   unconditionally commits each active key's sorted/deduplicated `purpose_scopes`, preventing
 ///   scope-stripping and v2-to-v1 downgrade attacks.
 pub fn canonical_trust_bundle_bytes(bundle: &KeyTrustBundleV1) -> Result<Vec<u8>, PresignError> {
-    let is_v2 = match bundle.schema_version.as_str() {
-        TRUST_BUNDLE_SCHEMA_V1 => false,
-        TRUST_BUNDLE_SCHEMA_V2 => true,
-        other => {
-            return Err(PresignError::InvalidField(format!(
-                "unsupported trust bundle schema_version: {other}"
-            )));
-        }
-    };
+    let schema =
+        parse_trust_bundle_schema_bytes(bundle.schema_version.as_bytes()).ok_or_else(|| {
+            PresignError::InvalidField(format!(
+                "unsupported trust bundle schema_version: {}",
+                bundle.schema_version
+            ))
+        })?;
     validate_key_id(&bundle.authority_key_id)?;
     if bundle.bundle_epoch == 0 {
         return Err(PresignError::InvalidField(
@@ -235,11 +729,7 @@ pub fn canonical_trust_bundle_bytes(bundle: &KeyTrustBundleV1) -> Result<Vec<u8>
         ));
     }
     let mut out = Vec::with_capacity(512);
-    out.extend_from_slice(if is_v2 {
-        TRUST_BUNDLE_DOMAIN_V2
-    } else {
-        TRUST_BUNDLE_DOMAIN_V1
-    });
+    out.extend_from_slice(schema.domain_prefix());
     push_len_prefixed(&mut out, bundle.schema_version.as_bytes())?;
     push_len_prefixed(&mut out, bundle.authority_key_id.as_bytes())?;
     out.extend_from_slice(&bundle.bundle_epoch.to_be_bytes());
@@ -254,13 +744,17 @@ pub fn canonical_trust_bundle_bytes(bundle: &KeyTrustBundleV1) -> Result<Vec<u8>
         if let Some(prev_id) = &k.rotated_from_key_id {
             validate_key_id(prev_id)?;
         }
-        if is_v2 {
-            validate_canonical_purpose_scopes(&k.purpose_scopes)?;
-        } else if !k.purpose_scopes.is_empty() {
-            return Err(PresignError::InvalidField(format!(
-                "schema {TRUST_BUNDLE_SCHEMA_V1} forbids non-empty purpose_scopes on key_id={}; use {TRUST_BUNDLE_SCHEMA_V2}",
-                k.key_id
-            )));
+        match validate_schema_purpose_scopes_bytes(schema, &k.purpose_scopes) {
+            Ok(()) => {}
+            Err(SchemaScopeCompatError::V1ForbidsPurposeScopes) => {
+                return Err(PresignError::InvalidField(format!(
+                    "schema {TRUST_BUNDLE_SCHEMA_V1} forbids non-empty purpose_scopes on key_id={}; use {TRUST_BUNDLE_SCHEMA_V2}",
+                    k.key_id
+                )));
+            }
+            Err(SchemaScopeCompatError::InvalidCanonicalScopes(_)) => {
+                validate_canonical_purpose_scopes(&k.purpose_scopes)?;
+            }
         }
         let pk_bytes = decode_hex_fixed::<32>(&k.public_key_hex, "public_key_hex")?;
         push_len_prefixed(&mut out, k.key_id.as_bytes())?;
@@ -270,7 +764,7 @@ pub fn canonical_trust_bundle_bytes(bundle: &KeyTrustBundleV1) -> Result<Vec<u8>
         out.extend_from_slice(&k.not_after_unix.to_be_bytes());
         push_opt_u64(&mut out, k.grace_until_unix);
         push_opt_str(&mut out, k.rotated_from_key_id.as_deref())?;
-        if is_v2 {
+        if schema == TrustBundleSchemaVersion::V2 {
             let scope_len = u32::try_from(k.purpose_scopes.len()).map_err(|_| {
                 PresignError::InvalidField("purpose_scopes count exceeds u32".to_owned())
             })?;
@@ -312,15 +806,13 @@ pub fn canonical_trust_bundle_bytes(bundle: &KeyTrustBundleV1) -> Result<Vec<u8>
 }
 
 fn validate_bundle_invariants(bundle: &KeyTrustBundleV1) -> Result<(), PresignError> {
-    let is_v2 = match bundle.schema_version.as_str() {
-        TRUST_BUNDLE_SCHEMA_V1 => false,
-        TRUST_BUNDLE_SCHEMA_V2 => true,
-        other => {
-            return Err(PresignError::InvalidField(format!(
-                "unsupported trust bundle schema_version: {other}"
-            )));
-        }
-    };
+    let schema =
+        parse_trust_bundle_schema_bytes(bundle.schema_version.as_bytes()).ok_or_else(|| {
+            PresignError::InvalidField(format!(
+                "unsupported trust bundle schema_version: {}",
+                bundle.schema_version
+            ))
+        })?;
     let mut seen_key_ids = HashSet::new();
     let mut seen_pubkeys = HashSet::new();
     let mut revoked_key_ids = HashSet::new();
@@ -357,13 +849,17 @@ fn validate_bundle_invariants(bundle: &KeyTrustBundleV1) -> Result<(), PresignEr
         if let Some(prev_id) = &k.rotated_from_key_id {
             validate_key_id(prev_id)?;
         }
-        if is_v2 {
-            validate_canonical_purpose_scopes(&k.purpose_scopes)?;
-        } else if !k.purpose_scopes.is_empty() {
-            return Err(PresignError::InvalidField(format!(
-                "schema {TRUST_BUNDLE_SCHEMA_V1} forbids non-empty purpose_scopes on key_id={}",
-                k.key_id
-            )));
+        match validate_schema_purpose_scopes_bytes(schema, &k.purpose_scopes) {
+            Ok(()) => {}
+            Err(SchemaScopeCompatError::V1ForbidsPurposeScopes) => {
+                return Err(PresignError::InvalidField(format!(
+                    "schema {TRUST_BUNDLE_SCHEMA_V1} forbids non-empty purpose_scopes on key_id={}",
+                    k.key_id
+                )));
+            }
+            Err(SchemaScopeCompatError::InvalidCanonicalScopes(_)) => {
+                validate_canonical_purpose_scopes(&k.purpose_scopes)?;
+            }
         }
         if k.not_after_unix <= k.not_before_unix {
             return Err(PresignError::InvalidTemporalWindow {
@@ -452,13 +948,12 @@ pub fn init_trust_bundle(
     for k in &mut initial_keys {
         k.purpose_scopes = normalize_purpose_scopes(&k.purpose_scopes)?;
     }
-    let schema_version = if initial_keys.iter().any(|k| !k.purpose_scopes.is_empty()) {
-        TRUST_BUNDLE_SCHEMA_V2
-    } else {
-        TRUST_BUNDLE_SCHEMA_V1
-    };
+    let schema = select_next_trust_bundle_schema(
+        None,
+        initial_keys.iter().any(|k| !k.purpose_scopes.is_empty()),
+    );
     let mut bundle = KeyTrustBundleV1 {
-        schema_version: schema_version.to_owned(),
+        schema_version: schema.as_str().to_owned(),
         authority_key_id: authority_key_id.to_owned(),
         bundle_epoch: 1,
         updated_at_unix: now_unix,
@@ -496,19 +991,26 @@ pub fn rotate_device_key(
         .map_err(|_| PresignError::InvalidField("invalid Ed25519 public key".to_owned()))?;
 
     // Reject re-registration of revoked key_id, revoked device_id, or revoked public key (R1-05).
-    for r in &prev.revocations {
-        if r.key_id.as_deref() == Some(new_key.key_id.as_str()) {
+    match check_revocation_precedence_bytes(
+        &prev.revocations,
+        new_key.key_id.as_bytes(),
+        Some(new_key.device_id.as_bytes()),
+    ) {
+        Ok(()) => {}
+        Err(RevocationPrecedenceDenial::KeyRevoked { .. }) => {
             return Err(PresignError::InvalidField(format!(
                 "cannot re-register revoked key_id: {}",
                 new_key.key_id
             )));
         }
-        if r.scope == RevocationScope::Device && r.device_id == new_key.device_id {
+        Err(RevocationPrecedenceDenial::DeviceRevoked { .. }) => {
             return Err(PresignError::InvalidField(format!(
                 "cannot rotate key for revoked device_id: {}",
                 new_key.device_id
             )));
         }
+    }
+    for r in &prev.revocations {
         if let Some(rev_pk) = r.revoked_public_key_hex.as_deref() {
             if let Ok(rev_bytes) = decode_hex_fixed::<32>(rev_pk, "revoked_public_key_hex") {
                 if rev_bytes == pk_bytes {
@@ -537,11 +1039,15 @@ pub fn rotate_device_key(
         }
     }
 
-    let next_epoch = prev
-        .bundle_epoch
-        .checked_add(1)
-        .ok_or_else(|| PresignError::InvalidField("bundle_epoch overflow".to_owned()))?;
-    let grace_deadline = now_unix.saturating_add(grace_secs);
+    let next_epoch = advance_bundle_epoch(prev.bundle_epoch)
+        .map_err(|msg| PresignError::InvalidField(msg.to_owned()))?;
+    let prev_schema =
+        parse_trust_bundle_schema_bytes(prev.schema_version.as_bytes()).ok_or_else(|| {
+            PresignError::InvalidField(format!(
+                "unsupported trust bundle schema_version: {}",
+                prev.schema_version
+            ))
+        })?;
 
     let mut active_keys = Vec::with_capacity(prev.active_keys.len() + 1);
     let mut previous_id: Option<String> = None;
@@ -551,12 +1057,12 @@ pub fn rotate_device_key(
                 if previous_id.is_none() {
                     previous_id = Some(existing.key_id.clone());
                 }
-                let bounded_grace = match existing.grace_until_unix {
-                    Some(g) => g.min(grace_deadline),
-                    None => grace_deadline,
-                }
-                .min(existing.not_after_unix);
-                if grace_secs > 0 && bounded_grace > now_unix {
+                if let Some(bounded_grace) = compute_rotated_grace_until_unix(
+                    existing.not_after_unix,
+                    existing.grace_until_unix,
+                    now_unix,
+                    grace_secs,
+                ) {
                     existing.grace_until_unix = Some(bounded_grace);
                     active_keys.push(existing);
                 }
@@ -571,16 +1077,13 @@ pub fn rotate_device_key(
     }
     active_keys.push(new_key);
 
-    let schema_version = if prev.schema_version == TRUST_BUNDLE_SCHEMA_V2
-        || active_keys.iter().any(|k| !k.purpose_scopes.is_empty())
-    {
-        TRUST_BUNDLE_SCHEMA_V2
-    } else {
-        TRUST_BUNDLE_SCHEMA_V1
-    };
+    let schema = select_next_trust_bundle_schema(
+        Some(prev_schema),
+        active_keys.iter().any(|k| !k.purpose_scopes.is_empty()),
+    );
 
     let mut next = KeyTrustBundleV1 {
-        schema_version: schema_version.to_owned(),
+        schema_version: schema.as_str().to_owned(),
         authority_key_id: authority_key_id.to_owned(),
         bundle_epoch: next_epoch,
         updated_at_unix: now_unix,
@@ -622,10 +1125,15 @@ pub fn revoke_device_key(
         validate_key_id(did)?;
     }
 
-    let next_epoch = prev
-        .bundle_epoch
-        .checked_add(1)
-        .ok_or_else(|| PresignError::InvalidField("bundle_epoch overflow".to_owned()))?;
+    let next_epoch = advance_bundle_epoch(prev.bundle_epoch)
+        .map_err(|msg| PresignError::InvalidField(msg.to_owned()))?;
+    let prev_schema =
+        parse_trust_bundle_schema_bytes(prev.schema_version.as_bytes()).ok_or_else(|| {
+            PresignError::InvalidField(format!(
+                "unsupported trust bundle schema_version: {}",
+                prev.schema_version
+            ))
+        })?;
 
     let mut remaining = Vec::new();
     let mut revocations = prev.revocations.clone();
@@ -691,16 +1199,13 @@ pub fn revoke_device_key(
         }
     }
 
-    let schema_version = if prev.schema_version == TRUST_BUNDLE_SCHEMA_V2
-        || remaining.iter().any(|k| !k.purpose_scopes.is_empty())
-    {
-        TRUST_BUNDLE_SCHEMA_V2
-    } else {
-        TRUST_BUNDLE_SCHEMA_V1
-    };
+    let schema = select_next_trust_bundle_schema(
+        Some(prev_schema),
+        remaining.iter().any(|k| !k.purpose_scopes.is_empty()),
+    );
 
     let mut next = KeyTrustBundleV1 {
-        schema_version: schema_version.to_owned(),
+        schema_version: schema.as_str().to_owned(),
         authority_key_id: authority_key_id.to_owned(),
         bundle_epoch: next_epoch,
         updated_at_unix: now_unix,
@@ -718,11 +1223,22 @@ pub fn verify_trust_bundle(
     authority_keys: &[TrustedKey],
     min_bundle_epoch: u64,
 ) -> Result<TrustBundleVerificationReport, PresignError> {
-    if bundle.bundle_epoch < min_bundle_epoch {
-        return Err(PresignError::MonotonicEpochRollback {
-            actual: bundle.bundle_epoch,
-            required_min: min_bundle_epoch,
-        });
+    match check_bundle_epoch_monotonic(bundle.bundle_epoch, min_bundle_epoch, None) {
+        Ok(_) => {}
+        Err(BundleEpochDenial::Rollback {
+            actual,
+            required_min,
+        }) => {
+            return Err(PresignError::MonotonicEpochRollback {
+                actual,
+                required_min,
+            });
+        }
+        Err(BundleEpochDenial::ZeroEpoch) => {
+            return Err(PresignError::InvalidField(
+                "bundle_epoch must be >= 1".to_owned(),
+            ));
+        }
     }
     validate_bundle_invariants(bundle)?;
     let canonical = canonical_trust_bundle_bytes(bundle)?;
@@ -800,59 +1316,50 @@ pub fn verify_envelope_with_trust_bundle_scoped(
         validate_purpose_scope(req_scope)?;
     }
 
-    let required_epoch = match offline_sync {
-        Some(sync) => min_bundle_epoch.max(sync.last_verified_bundle_epoch),
-        None => min_bundle_epoch,
-    };
+    let required_epoch = effective_min_bundle_epoch(min_bundle_epoch, offline_sync);
     verify_trust_bundle(bundle, authority_keys, required_epoch)?;
 
-    if base_options.now_unix < bundle.updated_at_unix {
-        return Err(PresignError::InvalidField(format!(
-            "trust_bundle_clock_rollback_detected: now_unix={} < bundle.updated_at_unix={}",
-            base_options.now_unix, bundle.updated_at_unix
-        )));
-    }
-
-    if let Some(sync) = offline_sync {
-        if sync.sync_required {
-            return Err(PresignError::InvalidField(
+    if let Err(denial) =
+        check_offline_sync_gate(base_options.now_unix, bundle.updated_at_unix, offline_sync)
+    {
+        return Err(match denial {
+            OfflineSyncGateDenial::BundleClockRollback {
+                now_unix,
+                bundle_updated_at_unix,
+            } => PresignError::InvalidField(format!(
+                "trust_bundle_clock_rollback_detected: now_unix={now_unix} < bundle.updated_at_unix={bundle_updated_at_unix}"
+            )),
+            OfflineSyncGateDenial::SyncRequired => PresignError::InvalidField(
                 "offline_sync_required: device must resync trust bundle before admission"
                     .to_owned(),
-            ));
-        }
-        if let Some(last_sync) = sync.last_sync_unix {
-            if last_sync == 0 {
-                return Err(PresignError::InvalidField(
-                    "offline_sync_invalid_last_sync_unix: must be > 0".to_owned(),
-                ));
-            }
-            if last_sync > base_options.now_unix {
-                return Err(PresignError::InvalidField(format!(
-                    "offline_clock_rollback_detected: last_sync_unix={last_sync} > now_unix={}",
-                    base_options.now_unix
-                )));
-            }
-        }
-        if let Some(max_stale) = sync.max_offline_staleness_secs {
-            let last_sync = sync.last_sync_unix.ok_or_else(|| {
-                PresignError::InvalidField(
-                    "offline_sync_missing_last_sync_unix (fail-closed)".to_owned(),
-                )
-            })?;
-            let elapsed = base_options.now_unix - last_sync;
-            if elapsed > max_stale {
-                return Err(PresignError::InvalidField(format!(
-                    "offline_trust_bundle_stale: elapsed={elapsed}s > max={max_stale}s (fail-closed until resync)"
-                )));
-            }
-        }
+            ),
+            OfflineSyncGateDenial::ZeroLastSyncUnix => PresignError::InvalidField(
+                "offline_sync_invalid_last_sync_unix: must be > 0".to_owned(),
+            ),
+            OfflineSyncGateDenial::OfflineClockRollback {
+                last_sync_unix,
+                now_unix,
+            } => PresignError::InvalidField(format!(
+                "offline_clock_rollback_detected: last_sync_unix={last_sync_unix} > now_unix={now_unix}"
+            )),
+            OfflineSyncGateDenial::MissingLastSyncUnix => PresignError::InvalidField(
+                "offline_sync_missing_last_sync_unix (fail-closed)".to_owned(),
+            ),
+            OfflineSyncGateDenial::Stale {
+                elapsed_secs,
+                max_staleness_secs,
+            } => PresignError::InvalidField(format!(
+                "offline_trust_bundle_stale: elapsed={elapsed_secs}s > max={max_staleness_secs}s (fail-closed until resync)"
+            )),
+        });
     }
 
-    if let Some(rev) = bundle
-        .revocations
-        .iter()
-        .find(|r| r.key_id.as_deref() == Some(envelope.signer_key_id.as_str()))
-    {
+    if let Err(RevocationPrecedenceDenial::KeyRevoked { index }) = check_revocation_precedence_bytes(
+        &bundle.revocations,
+        envelope.signer_key_id.as_bytes(),
+        None,
+    ) {
+        let rev = &bundle.revocations[index];
         return Err(PresignError::InvalidField(format!(
             "key_revoked: key_id={} device={} epoch={} reason={}",
             envelope.signer_key_id, rev.device_id, rev.revocation_epoch, rev.reason
@@ -865,54 +1372,96 @@ pub fn verify_envelope_with_trust_bundle_scoped(
         .find(|k| k.key_id == envelope.signer_key_id)
         .ok_or_else(|| PresignError::UntrustedSigner(envelope.signer_key_id.clone()))?;
 
-    if let Some(dev_rev) = bundle
-        .revocations
-        .iter()
-        .find(|r| r.scope == RevocationScope::Device && r.device_id == managed.device_id)
-    {
-        return Err(PresignError::InvalidField(format!(
-            "device_revoked: device={} epoch={} reason={}",
-            dev_rev.device_id, dev_rev.revocation_epoch, dev_rev.reason
-        )));
-    }
-
-    if base_options.now_unix < managed.not_before_unix {
-        return Err(PresignError::NotYetValid {
-            now_unix: base_options.now_unix,
-            issued_at_unix: managed.not_before_unix,
-        });
-    }
-    let effective_exp = managed.effective_expiry_unix();
-    if base_options.now_unix >= effective_exp {
-        return Err(PresignError::Expired {
-            now_unix: base_options.now_unix,
-            expires_at_unix: effective_exp,
+    if let Err(denial) = check_revocation_precedence_bytes(
+        &bundle.revocations,
+        managed.key_id.as_bytes(),
+        Some(managed.device_id.as_bytes()),
+    ) {
+        return Err(match denial {
+            RevocationPrecedenceDenial::KeyRevoked { index } => {
+                let rev = &bundle.revocations[index];
+                PresignError::InvalidField(format!(
+                    "key_revoked: key_id={} device={} epoch={} reason={}",
+                    managed.key_id, rev.device_id, rev.revocation_epoch, rev.reason
+                ))
+            }
+            RevocationPrecedenceDenial::DeviceRevoked { index } => {
+                let dev_rev = &bundle.revocations[index];
+                PresignError::InvalidField(format!(
+                    "device_revoked: device={} epoch={} reason={}",
+                    dev_rev.device_id, dev_rev.revocation_epoch, dev_rev.reason
+                ))
+            }
         });
     }
 
-    match required_purpose_scope {
-        Some(req_scope) => {
-            if managed.purpose_scopes.is_empty() {
-                return Err(PresignError::InvalidField(format!(
-                    "purpose_scope_denied: key_id={} is unscoped and cannot satisfy required_purpose_scope={req_scope}",
+    if let Err(denial) = check_managed_key_temporal_window(
+        base_options.now_unix,
+        managed.not_before_unix,
+        managed.not_after_unix,
+        managed.grace_until_unix,
+    ) {
+        return Err(match denial {
+            KeyTemporalDenial::InvalidWindow {
+                not_before_unix,
+                not_after_unix,
+            } => PresignError::InvalidTemporalWindow {
+                issued_at_unix: not_before_unix,
+                expires_at_unix: not_after_unix,
+            },
+            KeyTemporalDenial::NotYetValid {
+                now_unix,
+                not_before_unix,
+            } => PresignError::NotYetValid {
+                now_unix,
+                issued_at_unix: not_before_unix,
+            },
+            KeyTemporalDenial::Expired {
+                now_unix,
+                effective_expiry_unix,
+            } => PresignError::Expired {
+                now_unix,
+                expires_at_unix: effective_expiry_unix,
+            },
+        });
+    }
+
+    if let Err(denial) = verify_purpose_scope_gate_bytes(
+        &managed.purpose_scopes,
+        required_purpose_scope.map(str::as_bytes),
+    ) {
+        return Err(match denial {
+            PurposeScopeGateDenial::InvalidRequiredScope(_) => {
+                PresignError::InvalidField("invalid required_purpose_scope".to_owned())
+            }
+            PurposeScopeGateDenial::TooManyKeyScopes
+            | PurposeScopeGateDenial::InvalidKeyScope(_) => {
+                PresignError::InvalidField(format!(
+                    "purpose_scope_invalid: key_id={} carries invalid purpose_scopes",
                     managed.key_id
-                )));
+                ))
             }
-            if !managed.allows_purpose_scope(req_scope) {
-                return Err(PresignError::InvalidField(format!(
-                    "purpose_scope_denied: key_id={} scopes={:?} does not include required_purpose_scope={req_scope}",
-                    managed.key_id, managed.purpose_scopes
-                )));
-            }
-        }
-        None => {
-            if !managed.purpose_scopes.is_empty() {
-                return Err(PresignError::InvalidField(format!(
+            PurposeScopeGateDenial::PurposeScopeRequiredForScopedKey => {
+                PresignError::InvalidField(format!(
                     "purpose_scope_required: key_id={} has purpose_scopes={:?} and key requires explicit purpose_scope verification",
                     managed.key_id, managed.purpose_scopes
-                )));
+                ))
             }
-        }
+            PurposeScopeGateDenial::UnscopedKeyCannotSatisfyRequiredScope => {
+                let req_scope = required_purpose_scope.unwrap_or_default();
+                PresignError::InvalidField(format!(
+                    "purpose_scope_denied: key_id={} is unscoped and cannot satisfy required_purpose_scope={req_scope}",
+                    managed.key_id
+                ))
+            }
+            PurposeScopeGateDenial::PurposeScopeNotGranted => {
+                let req_scope = required_purpose_scope.unwrap_or_default();
+                PresignError::InvalidField(format!(
+                    "purpose_scope_denied: key_id={} scopes={:?} does not include required_purpose_scope={req_scope}",
+                    managed.key_id, managed.purpose_scopes
+                ))
+            }
+        });
     }
 
     let pk_bytes = decode_hex_fixed::<32>(&managed.public_key_hex, "public_key_hex")?;

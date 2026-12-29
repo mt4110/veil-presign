@@ -105,21 +105,29 @@ pub fn sha256_file(path: &Path) -> Result<[u8; 32], PresignError> {
     sha256_reader(file)
 }
 
-pub fn validate_key_id(key_id: &str) -> Result<(), PresignError> {
-    if key_id.is_empty() || key_id.len() > 128 {
-        return Err(PresignError::InvalidField(
-            "signer_key_id must be 1..=128 bytes".to_string(),
-        ));
+pub const MAX_KEY_ID_LEN: usize = 128;
+
+#[inline]
+pub const fn is_valid_key_id_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-')
+}
+
+pub fn validate_key_id_bytes(key_id: &[u8]) -> Result<(), &'static str> {
+    if key_id.is_empty() || key_id.len() > MAX_KEY_ID_LEN {
+        return Err("signer_key_id must be 1..=128 bytes");
     }
-    if !key_id
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
-    {
-        return Err(PresignError::InvalidField(
-            "signer_key_id contains disallowed characters".to_string(),
-        ));
+    let mut i = 0;
+    while i < key_id.len() {
+        if !is_valid_key_id_byte(key_id[i]) {
+            return Err("signer_key_id contains disallowed characters");
+        }
+        i += 1;
     }
     Ok(())
+}
+
+pub fn validate_key_id(key_id: &str) -> Result<(), PresignError> {
+    validate_key_id_bytes(key_id.as_bytes()).map_err(|msg| PresignError::InvalidField(msg.into()))
 }
 
 pub fn validate_layers(layers: &[DefenseLayer]) -> Result<(), PresignError> {
@@ -310,16 +318,16 @@ impl Default for CanonicalHeaderBuf {
     }
 }
 
-/// Writes the domain-separated canonical JSON prefix into a fixed stack buffer.
+/// Writes the domain-separated canonical JSON prefix into a fixed stack buffer from raw bytes.
 /// Fails closed (returns `None`) if the formatted header would exceed `CANONICAL_HEADER_CAPACITY`.
-/// Called directly by `write_canonical_payload_into` and verified directly by Kani.
-pub fn write_canonical_header_fixed(
+/// Called directly by `write_canonical_header_fixed` / `write_canonical_payload_into` and Kani.
+pub fn write_canonical_header_fixed_bytes(
     schema_version: u32,
     subject_kind: crate::types::SubjectKind,
     monotonic_epoch: u64,
     issued_at_unix: u64,
     expires_at_unix: u64,
-    signer_key_id: &str,
+    signer_key_id: &[u8],
 ) -> Option<CanonicalHeaderBuf> {
     let mut buf = CanonicalHeaderBuf::new();
     buf.push_slice(DOMAIN_PREFIX)?;
@@ -333,11 +341,32 @@ pub fn write_canonical_header_fixed(
     buf.push_slice(b",\"schema_version\":")?;
     buf.push_u64_decimal(u64::from(schema_version))?;
     buf.push_slice(b",\"signer_key_id\":\"")?;
-    buf.push_slice(signer_key_id.as_bytes())?;
+    buf.push_slice(signer_key_id)?;
     buf.push_slice(b"\",\"subject_kind\":\"")?;
     buf.push_slice(subject_kind.as_str().as_bytes())?;
     buf.push_byte(b'"')?;
     Some(buf)
+}
+
+/// Writes the domain-separated canonical JSON prefix into a fixed stack buffer.
+/// Fails closed (returns `None`) if the formatted header would exceed `CANONICAL_HEADER_CAPACITY`.
+/// Called directly by `write_canonical_payload_into` and verified directly by Kani.
+pub fn write_canonical_header_fixed(
+    schema_version: u32,
+    subject_kind: crate::types::SubjectKind,
+    monotonic_epoch: u64,
+    issued_at_unix: u64,
+    expires_at_unix: u64,
+    signer_key_id: &str,
+) -> Option<CanonicalHeaderBuf> {
+    write_canonical_header_fixed_bytes(
+        schema_version,
+        subject_kind,
+        monotonic_epoch,
+        issued_at_unix,
+        expires_at_unix,
+        signer_key_id.as_bytes(),
+    )
 }
 
 /// Pure core serializer writing the canonical domain-separated payload directly into `out`.
