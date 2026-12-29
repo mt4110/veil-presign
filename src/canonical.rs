@@ -232,43 +232,53 @@ fn push_host_binding(out: &mut Vec<u8>, hb: &HostBinding) {
     out.push(b'}');
 }
 
+pub const CANONICAL_HEADER_CAPACITY: usize = 384;
+
 /// Fixed-capacity stack buffer used to format the canonical header without heap reallocation.
 /// Directly called by `write_canonical_payload_into` and verified by Kani with zero allocator noise.
 pub struct CanonicalHeaderBuf {
-    pub data: [u8; 256],
+    pub data: [u8; CANONICAL_HEADER_CAPACITY],
     pub len: usize,
 }
 
 impl CanonicalHeaderBuf {
     pub const fn new() -> Self {
         Self {
-            data: [0u8; 256],
+            data: [0u8; CANONICAL_HEADER_CAPACITY],
             len: 0,
         }
     }
 
     #[inline]
-    pub fn push_byte(&mut self, b: u8) {
-        if self.len < 256 {
-            self.data[self.len] = b;
-            self.len += 1;
+    #[must_use]
+    pub fn push_byte(&mut self, b: u8) -> Option<()> {
+        if self.len >= CANONICAL_HEADER_CAPACITY {
+            return None;
         }
+        self.data[self.len] = b;
+        self.len += 1;
+        Some(())
     }
 
     #[inline]
-    pub fn push_slice(&mut self, s: &[u8]) {
+    #[must_use]
+    pub fn push_slice(&mut self, s: &[u8]) -> Option<()> {
+        if s.len() > CANONICAL_HEADER_CAPACITY - self.len {
+            return None;
+        }
         let mut i = 0;
-        while i < s.len() && self.len < 256 {
+        while i < s.len() {
             self.data[self.len] = s[i];
             self.len += 1;
             i += 1;
         }
+        Some(())
     }
 
-    pub fn push_u64_decimal(&mut self, mut val: u64) {
+    #[must_use]
+    pub fn push_u64_decimal(&mut self, mut val: u64) -> Option<()> {
         if val < 10 {
-            self.push_byte(b'0' + val as u8);
-            return;
+            return self.push_byte(b'0' + val as u8);
         }
         let mut digits = [0u8; 20];
         let mut count = 0usize;
@@ -284,8 +294,9 @@ impl CanonicalHeaderBuf {
             if k >= count {
                 break;
             }
-            self.push_byte(digits[count - 1 - k]);
+            self.push_byte(digits[count - 1 - k])?;
         }
+        Some(())
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -300,6 +311,7 @@ impl Default for CanonicalHeaderBuf {
 }
 
 /// Writes the domain-separated canonical JSON prefix into a fixed stack buffer.
+/// Fails closed (returns `None`) if the formatted header would exceed `CANONICAL_HEADER_CAPACITY`.
 /// Called directly by `write_canonical_payload_into` and verified directly by Kani.
 pub fn write_canonical_header_fixed(
     schema_version: u32,
@@ -308,24 +320,24 @@ pub fn write_canonical_header_fixed(
     issued_at_unix: u64,
     expires_at_unix: u64,
     signer_key_id: &str,
-) -> CanonicalHeaderBuf {
+) -> Option<CanonicalHeaderBuf> {
     let mut buf = CanonicalHeaderBuf::new();
-    buf.push_slice(DOMAIN_PREFIX);
-    buf.push_byte(b'{');
-    buf.push_slice(b"\"expires_at_unix\":");
-    buf.push_u64_decimal(expires_at_unix);
-    buf.push_slice(b",\"issued_at_unix\":");
-    buf.push_u64_decimal(issued_at_unix);
-    buf.push_slice(b",\"monotonic_epoch\":");
-    buf.push_u64_decimal(monotonic_epoch);
-    buf.push_slice(b",\"schema_version\":");
-    buf.push_u64_decimal(u64::from(schema_version));
-    buf.push_slice(b",\"signer_key_id\":\"");
-    buf.push_slice(signer_key_id.as_bytes());
-    buf.push_slice(b"\",\"subject_kind\":\"");
-    buf.push_slice(subject_kind.as_str().as_bytes());
-    buf.push_byte(b'"');
-    buf
+    buf.push_slice(DOMAIN_PREFIX)?;
+    buf.push_byte(b'{')?;
+    buf.push_slice(b"\"expires_at_unix\":")?;
+    buf.push_u64_decimal(expires_at_unix)?;
+    buf.push_slice(b",\"issued_at_unix\":")?;
+    buf.push_u64_decimal(issued_at_unix)?;
+    buf.push_slice(b",\"monotonic_epoch\":")?;
+    buf.push_u64_decimal(monotonic_epoch)?;
+    buf.push_slice(b",\"schema_version\":")?;
+    buf.push_u64_decimal(u64::from(schema_version))?;
+    buf.push_slice(b",\"signer_key_id\":\"")?;
+    buf.push_slice(signer_key_id.as_bytes())?;
+    buf.push_slice(b"\",\"subject_kind\":\"")?;
+    buf.push_slice(subject_kind.as_str().as_bytes())?;
+    buf.push_byte(b'"')?;
+    Some(buf)
 }
 
 /// Pure core serializer writing the canonical domain-separated payload directly into `out`.
@@ -353,7 +365,8 @@ pub fn write_canonical_payload_into(
         payload.issued_at_unix,
         payload.expires_at_unix,
         &payload.signer_key_id,
-    );
+    )
+    .ok_or_else(|| PresignError::InvalidField("canonical header buffer overflow".to_string()))?;
     out.extend_from_slice(hdr.as_slice());
     if let Some(bundle_hex) = &payload.cosign_bundle_sha256 {
         out.extend_from_slice(b",\"cosign_bundle_sha256\":\"");
@@ -389,4 +402,47 @@ pub fn canonical_signing_bytes(payload: &PreSignPayload) -> Result<Vec<u8>, Pres
     let mut out = Vec::with_capacity(512);
     write_canonical_payload_into(&mut out, payload)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::SubjectKind;
+
+    #[test]
+    fn canonical_header_worst_case_fits_and_overflow_fails_closed() {
+        let max_key_id = "k".repeat(128);
+        let hdr = write_canonical_header_fixed(
+            u32::MAX,
+            SubjectKind::IncidentSpec,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            &max_key_id,
+        )
+        .expect("worst-case valid canonical header must fit within 384 bytes");
+        assert!(hdr.len <= CANONICAL_HEADER_CAPACITY);
+        let rendered = std::str::from_utf8(hdr.as_slice()).expect("valid UTF-8");
+        assert!(rendered.ends_with(",\"subject_kind\":\"incident_spec\""));
+
+        // Oversized signer_key_id must fail closed (None) instead of silently truncating.
+        let oversized_key_id = "k".repeat(CANONICAL_HEADER_CAPACITY);
+        assert!(write_canonical_header_fixed(
+            SCHEMA_VERSION_V1,
+            SubjectKind::Policy,
+            1,
+            1,
+            2,
+            &oversized_key_id,
+        )
+        .is_none());
+
+        // Direct buffer overflow checks on push_byte and push_slice.
+        let mut buf = CanonicalHeaderBuf::new();
+        assert!(buf.push_slice(&[b'a'; CANONICAL_HEADER_CAPACITY]).is_some());
+        assert_eq!(buf.len, CANONICAL_HEADER_CAPACITY);
+        assert!(buf.push_byte(b'b').is_none());
+        assert!(buf.push_slice(b"cd").is_none());
+        assert_eq!(buf.len, CANONICAL_HEADER_CAPACITY);
+    }
 }

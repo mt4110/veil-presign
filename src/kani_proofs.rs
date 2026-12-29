@@ -158,6 +158,15 @@ fn proof_prod_validate_layers_strict_order() {
     assert!(validate_layers(&[a, b]).is_ok() == (a < b));
 }
 
+fn must_header(
+    hdr: Option<crate::canonical::CanonicalHeaderBuf>,
+) -> crate::canonical::CanonicalHeaderBuf {
+    match hdr {
+        Some(h) => h,
+        None => panic!("canonical header buffer overflow"),
+    }
+}
+
 /// Proof 6: Production `write_canonical_header_fixed` always begins with `VEIL_PRESIGN_V1\n`
 /// and never collides across distinct `monotonic_epoch` (single-digit, multi-digit, `u64::MAX`)
 /// or across any distinct pair of `SubjectKind` variants.
@@ -167,38 +176,38 @@ fn proof_prod_canonical_domain_separation_and_injectivity() {
     // (exercises both fast-path and multi-digit decimal encoding in production code).
     let epochs: [u64; 4] = [1, 2, 10, u64::MAX];
     let mut hdrs = [
-        write_canonical_header_fixed(
+        must_header(write_canonical_header_fixed(
             SCHEMA_VERSION_V1,
             SubjectKind::Binary,
             epochs[0],
             1,
             2,
             "k1",
-        ),
-        write_canonical_header_fixed(
+        )),
+        must_header(write_canonical_header_fixed(
             SCHEMA_VERSION_V1,
             SubjectKind::Binary,
             epochs[1],
             1,
             2,
             "k1",
-        ),
-        write_canonical_header_fixed(
+        )),
+        must_header(write_canonical_header_fixed(
             SCHEMA_VERSION_V1,
             SubjectKind::Binary,
             epochs[2],
             1,
             2,
             "k1",
-        ),
-        write_canonical_header_fixed(
+        )),
+        must_header(write_canonical_header_fixed(
             SCHEMA_VERSION_V1,
             SubjectKind::Binary,
             epochs[3],
             1,
             2,
             "k1",
-        ),
+        )),
     ];
     let _ = &mut hdrs;
     let mut a = 0;
@@ -228,22 +237,22 @@ fn proof_prod_canonical_domain_separation_and_injectivity() {
     let k1: u8 = kani::any();
     let k2: u8 = kani::any();
     kani::assume(k1 < 7 && k2 < 7 && k1 != k2);
-    let s1 = write_canonical_header_fixed(
+    let s1 = must_header(write_canonical_header_fixed(
         SCHEMA_VERSION_V1,
         subject_kind_from_index(k1),
         1,
         1,
         2,
         "k1",
-    );
-    let s2 = write_canonical_header_fixed(
+    ));
+    let s2 = must_header(write_canonical_header_fixed(
         SCHEMA_VERSION_V1,
         subject_kind_from_index(k2),
         1,
         1,
         2,
         "k1",
-    );
+    ));
     let mut differs = s1.len != s2.len;
     if !differs {
         let mut i = 100;

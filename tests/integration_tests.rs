@@ -144,6 +144,76 @@ fn sign_and_verify_roundtrip_and_tamper_rejection() {
 }
 
 #[test]
+fn max_len_signer_key_id_includes_subject_kind_and_rejects_kind_tampering() {
+    let long_key_id = "k".repeat(128);
+    let kp = generate_keypair(&long_key_id).unwrap();
+    let trusted = TrustedKey {
+        key_id: kp.key_id.clone(),
+        verifying_key: kp.verifying_key,
+    };
+    let digest = sha256_bytes(b"policy-artifact-with-128-byte-key-id");
+
+    let env = sign_payload(
+        &SignRequest {
+            subject_kind: SubjectKind::Policy,
+            subject_sha256: digest,
+            target_layers: vec![DefenseLayer::L5],
+            host_binding: None,
+            monotonic_epoch: u64::MAX,
+            issued_at_unix: 1_700_000_000,
+            expires_at_unix: 1_700_086_400,
+            signer_key_id: long_key_id.clone(),
+            cosign_bundle_sha256: None,
+        },
+        &kp.signing_key,
+    )
+    .unwrap();
+
+    // Canonical signed bytes must contain the complete subject_kind field without truncation.
+    let canonical = canonical_signing_bytes(&env.payload()).unwrap();
+    let canonical_str = std::str::from_utf8(&canonical).unwrap();
+    assert!(
+        canonical_str.contains(&format!(
+            "\"signer_key_id\":\"{long_key_id}\",\"subject_kind\":\"policy\""
+        )),
+        "canonical bytes must preserve full signer_key_id and subject_kind: {canonical_str}"
+    );
+
+    // Valid Policy envelope verifies cleanly.
+    let policy_opts = VerifyOptions {
+        now_unix: 1_700_010_000,
+        min_monotonic_epoch: 1,
+        expected_subject_kind: Some(SubjectKind::Policy),
+        required_layer: Some(DefenseLayer::L5),
+        host_context: None,
+        expected_cosign_bundle_sha256: None,
+        trusted_keys: vec![trusted.clone()],
+    };
+    assert!(
+        verify_envelope(&env, &digest, &policy_opts)
+            .unwrap()
+            .verified
+    );
+
+    // Editing subject_kind from Policy to Binary without re-signing MUST fail signature verification.
+    let mut tampered = env.clone();
+    tampered.subject_kind = SubjectKind::Binary;
+    let binary_opts = VerifyOptions {
+        now_unix: 1_700_010_000,
+        min_monotonic_epoch: 1,
+        expected_subject_kind: Some(SubjectKind::Binary),
+        required_layer: Some(DefenseLayer::L5),
+        host_context: None,
+        expected_cosign_bundle_sha256: None,
+        trusted_keys: vec![trusted],
+    };
+    assert!(matches!(
+        verify_envelope(&tampered, &digest, &binary_opts),
+        Err(PresignError::SignatureInvalid)
+    ));
+}
+
+#[test]
 fn keyfile_roundtrip_and_unix_0600_permissions() {
     let dir = TempDir::new().unwrap();
     let sec = dir.path().join("signer.secret.json");

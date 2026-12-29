@@ -2,25 +2,24 @@
 #![deny(clippy::all)]
 
 use clap::{Parser, Subcommand};
-use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 use veil_presign::rotation::{
-    init_trust_bundle, load_trust_bundle_file, revoke_device_key, rotate_device_key,
-    save_trust_bundle_file, verify_envelope_with_trust_bundle, verify_trust_bundle,
-    ManagedDeviceKey, OfflineSyncPolicy,
+    init_trust_bundle, load_trust_bundle_file, normalize_purpose_scopes, revoke_device_key,
+    rotate_device_key, save_trust_bundle_file, verify_envelope_with_trust_bundle_scoped,
+    verify_trust_bundle, write_atomic_regular_file, ManagedDeviceKey, OfflineSyncPolicy,
 };
 use veil_presign::{
     encode_hex, exec_verified_command, generate_keypair, handle_stdio_signer_request,
-    hash_file_pinned, load_public_key_file, load_se_public_key_file, load_secret_key_file,
-    read_bounded, save_public_key_file, save_secret_key_file, sha256_file, sign_payload,
-    sign_payload_external_with_verifier, verify_envelope, verify_tree_manifest,
-    AppleSecureEnclaveVerifier, DefenseLayer, ExecGateRequest, ExternalSignOptions,
-    ExternalSignerTransport, HardwareAttestationVerifier, HostBinding, HostContext,
-    PreSignEnvelope, SignRequest, SubjectKind, VerifyOptions, DEFAULT_SIGNER_TIMEOUT_MS,
-    MAX_SIGNER_RESPONSE_BYTES,
+    hash_file_pinned, load_linux_hw_public_key_file, load_public_key_file, load_se_public_key_file,
+    load_secret_key_file, probe_linux_hw_rot, read_bounded, save_public_key_file,
+    save_secret_key_file, sha256_file, sign_payload, sign_payload_external_with_verifier,
+    verify_envelope, verify_tree_manifest, AppleSecureEnclaveVerifier, DefenseLayer,
+    ExecGateRequest, ExternalSignOptions, ExternalSignerTransport, HardwareAttestationVerifier,
+    HostBinding, HostContext, LinuxHwAttestationVerifier, PreSignEnvelope, SignRequest,
+    SubjectKind, VerifyOptions, DEFAULT_SIGNER_TIMEOUT_MS, MAX_SIGNER_RESPONSE_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -73,6 +72,10 @@ enum Commands {
         expected_public_key: Option<PathBuf>,
         #[arg(long)]
         se_public_key: Vec<PathBuf>,
+        #[arg(long)]
+        linux_hw_public_key: Vec<PathBuf>,
+        #[arg(long)]
+        purpose_scope: Option<String>,
         #[arg(long)]
         require_hw_attestation: bool,
         #[arg(long, default_value_t = DEFAULT_SIGNER_TIMEOUT_MS)]
@@ -161,13 +164,16 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum TrustCommands {
-    /// Initialize a root-signed KeyTrustBundle v1 with initial device key(s)
+    /// Initialize a root-signed KeyTrustBundle (v1 unscoped or v2 with purpose scopes)
     Init {
         #[arg(long)]
         authority_secret: PathBuf,
         /// Initial device entries formatted as `<device_id>=<public_key_json_path>`
         #[arg(long = "device-key")]
         device_keys: Vec<String>,
+        /// Optional purpose scopes applied to initialized device keys (e.g. backup,log_ship)
+        #[arg(long = "purpose-scope", value_delimiter = ',')]
+        purpose_scopes: Vec<String>,
         #[arg(long, default_value_t = 86400 * 30)]
         ttl_secs: u64,
         #[arg(long)]
@@ -185,6 +191,9 @@ enum TrustCommands {
         device_id: String,
         #[arg(long)]
         new_public_key: PathBuf,
+        /// Optional purpose scopes bound to the rotated device key (e.g. backup,admin)
+        #[arg(long = "purpose-scope", value_delimiter = ',')]
+        purpose_scopes: Vec<String>,
         #[arg(long, default_value_t = 3600)]
         grace_secs: u64,
         #[arg(long, default_value_t = 86400 * 30)]
@@ -240,6 +249,9 @@ enum TrustCommands {
         kind: Option<SubjectKind>,
         #[arg(long)]
         require_layer: Option<DefenseLayer>,
+        /// Require the signing key to carry this exact purpose scope (required for scoped v2 keys; fail-closed)
+        #[arg(long = "purpose-scope")]
+        purpose_scope: Option<String>,
         #[arg(long)]
         now_unix: Option<u64>,
         #[arg(long)]
@@ -248,6 +260,11 @@ enum TrustCommands {
         last_sync_unix: Option<u64>,
         #[arg(long, default_value_t = false)]
         sync_required: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read-only non-destructive probe of host hardware Root of Trust (TPM 2.0 / FIDO2 HID)
+    ProbeHw {
         #[arg(long)]
         json: bool,
     },
@@ -291,6 +308,8 @@ fn run(cli: Cli) -> Result<i32, String> {
             key_id,
             expected_public_key,
             se_public_key,
+            linux_hw_public_key,
+            purpose_scope,
             require_hw_attestation,
             signer_timeout_ms,
             attestation_out,
@@ -345,9 +364,13 @@ fn run(cli: Cli) -> Result<i32, String> {
             };
 
             let envelope = if let Some(secret_key_path) = secret_key {
-                if require_hw_attestation || !se_public_key.is_empty() {
+                if require_hw_attestation
+                    || !se_public_key.is_empty()
+                    || !linux_hw_public_key.is_empty()
+                    || purpose_scope.is_some()
+                {
                     return Err(
-                        "--require-hw-attestation / --se-public-key cannot be satisfied with local --secret-key"
+                        "--require-hw-attestation / --se-public-key / --linux-hw-public-key / --purpose-scope cannot be satisfied with local --secret-key"
                             .to_string(),
                     );
                 }
@@ -413,6 +436,18 @@ fn run(cli: Cli) -> Result<i32, String> {
                     unreachable!("validated mode_count == 1")
                 };
 
+                if !se_public_key.is_empty() && !linux_hw_public_key.is_empty() {
+                    return Err(
+                        "--se-public-key and --linux-hw-public-key are mutually exclusive"
+                            .to_string(),
+                    );
+                }
+                if purpose_scope.is_some() && linux_hw_public_key.is_empty() {
+                    return Err(
+                        "--purpose-scope on sign requires --linux-hw-public-key".to_string()
+                    );
+                }
+
                 let se_verifier = if se_public_key.is_empty() {
                     None
                 } else {
@@ -423,11 +458,31 @@ fn run(cli: Cli) -> Result<i32, String> {
                         .map_err(|e| e.to_string())?;
                     Some(AppleSecureEnclaveVerifier::new(pinned).map_err(|e| e.to_string())?)
                 };
-                let hw_verifier: Option<&dyn HardwareAttestationVerifier> = se_verifier
-                    .as_ref()
-                    .map(|v| v as &dyn HardwareAttestationVerifier);
+                let linux_hw_verifier = if linux_hw_public_key.is_empty() {
+                    None
+                } else {
+                    let pinned = linux_hw_public_key
+                        .iter()
+                        .map(|p| load_linux_hw_public_key_file(p))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| e.to_string())?;
+                    Some(
+                        LinuxHwAttestationVerifier::with_required_scope(pinned, purpose_scope)
+                            .map_err(|e| e.to_string())?,
+                    )
+                };
+                let hw_verifier: Option<&dyn HardwareAttestationVerifier> =
+                    if let Some(ref v) = se_verifier {
+                        Some(v as &dyn HardwareAttestationVerifier)
+                    } else {
+                        linux_hw_verifier
+                            .as_ref()
+                            .map(|v| v as &dyn HardwareAttestationVerifier)
+                    };
 
-                let effective_require_hw = require_hw_attestation || !se_public_key.is_empty();
+                let effective_require_hw = require_hw_attestation
+                    || !se_public_key.is_empty()
+                    || !linux_hw_public_key.is_empty();
                 let outcome = sign_payload_external_with_verifier(
                     &SignRequest {
                         subject_kind: kind,
@@ -451,16 +506,18 @@ fn run(cli: Cli) -> Result<i32, String> {
                 .map_err(|e| e.to_string())?;
 
                 if let Some(attestation_path) = attestation_out {
-                    let report_json = serde_json::to_string_pretty(&outcome.attestation_report)
+                    let mut report_bytes = serde_json::to_vec_pretty(&outcome.attestation_report)
                         .map_err(|e| e.to_string())?;
-                    fs::write(&attestation_path, format!("{report_json}\n"))
+                    report_bytes.push(b'\n');
+                    write_atomic_regular_file(&attestation_path, &report_bytes, 0o600)
                         .map_err(|e| e.to_string())?;
                 }
                 outcome.envelope
             };
 
-            let serialized = serde_json::to_string_pretty(&envelope).map_err(|e| e.to_string())?;
-            fs::write(&out, format!("{serialized}\n")).map_err(|e| e.to_string())?;
+            let mut serialized = serde_json::to_vec_pretty(&envelope).map_err(|e| e.to_string())?;
+            serialized.push(b'\n');
+            write_atomic_regular_file(&out, &serialized, 0o644).map_err(|e| e.to_string())?;
             println!(
                 "signed subject={} kind={} epoch={} out={}",
                 subject.display(),
@@ -498,7 +555,11 @@ fn run(cli: Cli) -> Result<i32, String> {
             now_unix,
             json,
         } => {
-            let env_raw = fs::read_to_string(&envelope).map_err(|e| e.to_string())?;
+            let env_raw = veil_presign::rotation::read_bounded_regular_string(
+                &envelope,
+                veil_presign::rotation::MAX_TRUST_BUNDLE_BYTES,
+            )
+            .map_err(|e| e.to_string())?;
             let parsed_env: PreSignEnvelope =
                 serde_json::from_str(&env_raw).map_err(|e| e.to_string())?;
             let pinned = hash_file_pinned(&subject).map_err(|e| e.to_string())?;
@@ -562,7 +623,11 @@ fn run(cli: Cli) -> Result<i32, String> {
             json_audit,
             cmd,
         } => {
-            let env_raw = fs::read_to_string(&envelope).map_err(|e| e.to_string())?;
+            let env_raw = veil_presign::rotation::read_bounded_regular_string(
+                &envelope,
+                veil_presign::rotation::MAX_TRUST_BUNDLE_BYTES,
+            )
+            .map_err(|e| e.to_string())?;
             let parsed_env: PreSignEnvelope =
                 serde_json::from_str(&env_raw).map_err(|e| e.to_string())?;
             let trusted_keys = public_key
@@ -595,9 +660,11 @@ fn run(cli: Cli) -> Result<i32, String> {
             .map_err(|e| e.to_string())?;
 
             if let Some(audit_path) = json_audit {
-                let serialized =
-                    serde_json::to_string_pretty(&outcome).map_err(|e| e.to_string())?;
-                fs::write(audit_path, format!("{serialized}\n")).map_err(|e| e.to_string())?;
+                let mut serialized =
+                    serde_json::to_vec_pretty(&outcome).map_err(|e| e.to_string())?;
+                serialized.push(b'\n');
+                write_atomic_regular_file(&audit_path, &serialized, 0o600)
+                    .map_err(|e| e.to_string())?;
             }
             Ok(outcome.exit_code)
         }
@@ -640,12 +707,15 @@ fn run(cli: Cli) -> Result<i32, String> {
             TrustCommands::Init {
                 authority_secret,
                 device_keys,
+                purpose_scopes,
                 ttl_secs,
                 now_unix,
                 out,
             } => {
                 let (auth_id, auth_sk) =
                     load_secret_key_file(&authority_secret).map_err(|e| e.to_string())?;
+                let normalized_scopes =
+                    normalize_purpose_scopes(&purpose_scopes).map_err(|e| e.to_string())?;
                 let now = match now_unix {
                     Some(ts) => ts,
                     None => current_unix_secs()?,
@@ -665,13 +735,15 @@ fn run(cli: Cli) -> Result<i32, String> {
                         not_after_unix: now.saturating_add(ttl_secs),
                         grace_until_unix: None,
                         rotated_from_key_id: None,
+                        purpose_scopes: normalized_scopes.clone(),
                     });
                 }
                 let bundle = init_trust_bundle(&auth_id, &auth_sk, managed, now)
                     .map_err(|e| e.to_string())?;
                 save_trust_bundle_file(&out, &bundle).map_err(|e| e.to_string())?;
                 println!(
-                    "TRUST_INIT epoch={} authority={} active_keys={} out={}",
+                    "TRUST_INIT schema={} epoch={} authority={} active_keys={} out={}",
+                    bundle.schema_version,
                     bundle.bundle_epoch,
                     bundle.authority_key_id,
                     bundle.active_keys.len(),
@@ -684,6 +756,7 @@ fn run(cli: Cli) -> Result<i32, String> {
                 authority_secret,
                 device_id,
                 new_public_key,
+                purpose_scopes,
                 grace_secs,
                 ttl_secs,
                 now_unix,
@@ -693,6 +766,8 @@ fn run(cli: Cli) -> Result<i32, String> {
                 let (auth_id, auth_sk) =
                     load_secret_key_file(&authority_secret).map_err(|e| e.to_string())?;
                 let tk = load_public_key_file(&new_public_key).map_err(|e| e.to_string())?;
+                let normalized_scopes =
+                    normalize_purpose_scopes(&purpose_scopes).map_err(|e| e.to_string())?;
                 let now = match now_unix {
                     Some(ts) => ts,
                     None => current_unix_secs()?,
@@ -705,12 +780,14 @@ fn run(cli: Cli) -> Result<i32, String> {
                     not_after_unix: now.saturating_add(ttl_secs),
                     grace_until_unix: None,
                     rotated_from_key_id: None,
+                    purpose_scopes: normalized_scopes,
                 };
                 let next = rotate_device_key(&prev, &auth_id, &auth_sk, new_key, grace_secs, now)
                     .map_err(|e| e.to_string())?;
                 save_trust_bundle_file(&out, &next).map_err(|e| e.to_string())?;
                 println!(
-                    "TRUST_ROTATE epoch={} active_keys={} grace_secs={} out={}",
+                    "TRUST_ROTATE schema={} epoch={} active_keys={} grace_secs={} out={}",
+                    next.schema_version,
                     next.bundle_epoch,
                     next.active_keys.len(),
                     grace_secs,
@@ -793,6 +870,7 @@ fn run(cli: Cli) -> Result<i32, String> {
                 min_epoch,
                 kind,
                 require_layer,
+                purpose_scope,
                 now_unix,
                 max_offline_staleness_secs,
                 last_sync_unix,
@@ -852,7 +930,7 @@ fn run(cli: Cli) -> Result<i32, String> {
                     expected_cosign_bundle_sha256: None,
                     trusted_keys: vec![],
                 };
-                let rep = verify_envelope_with_trust_bundle(
+                let rep = verify_envelope_with_trust_bundle_scoped(
                     &loaded,
                     &authorities,
                     min_bundle_epoch,
@@ -860,6 +938,7 @@ fn run(cli: Cli) -> Result<i32, String> {
                     &subject_digest,
                     &opts,
                     sync_policy.as_ref(),
+                    purpose_scope.as_deref(),
                 )
                 .map_err(|e| e.to_string())?;
                 if json {
@@ -871,6 +950,28 @@ fn run(cli: Cli) -> Result<i32, String> {
                     println!(
                         "TRUST_ENVELOPE_OK signer={} epoch={}",
                         rep.signer_key_id, rep.monotonic_epoch
+                    );
+                }
+                Ok(0)
+            }
+            TrustCommands::ProbeHw { json } => {
+                let report = probe_linux_hw_rot();
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "HW_ROT_PROBE os={} arch={} tpm2_rm={} tpm2_raw={} tpm2_accessible={} fido2_hid={} recommended_tier={} mode={}",
+                        report.os,
+                        report.arch,
+                        report.tpm2_rm_present,
+                        report.tpm2_raw_present,
+                        report.tpm2_accessible,
+                        report.fido2_hid_present,
+                        report.recommended_tier,
+                        report.mode
                     );
                 }
                 Ok(0)

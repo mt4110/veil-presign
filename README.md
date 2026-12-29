@@ -10,6 +10,7 @@ Build-time provenance (SLSA + Cosign) proves how an artifact was built, while `v
 - **Rollback protection**: strictly enforces `monotonic_epoch >= min_monotonic_epoch` and `issued_at_unix <= now < expires_at_unix`.
 - **Host & inode binding**: optional `os`, `arch`, `workload_id`, and Linux `(dev, ino)` pinning.
 - **Linux TOCTOU-resistant `exec-gate`**: pins the target with `O_PATH | O_NOFOLLOW | O_CLOEXEC`, rejects symlinks and world-writable files, streams SHA-256 from `/proc/self/fd/<opath_fd>`, verifies the envelope, and executes `/proc/self/fd/<read_fd>` with zero `unsafe` code.
+- **Purpose-scoped `KeyTrustBundleV2` & Linux HW Root of Trust**: root-signed trust bundles (`veil-presign.trust-bundle.v2`, domain-separated from v1 to prevent scope-stripping downgrades) bind strict ASCII `--purpose-scope` claims per key with fail-closed verification, alongside Linux TPM 2.0 / FIDO2 HID attestation verification (`--linux-hw-public-key`) and read-only host discovery (`trust probe-hw`).
 - **Direct production-code Kani proofs**: `src/kani_proofs.rs` verifies the actual production temporal, epoch, host-binding, constant-time digest, hex codec, layer canonicalization, and canonical-byte framing functions directly.
 
 ## CLI Usage
@@ -53,7 +54,7 @@ veil-presign audit-tree \
   --min-epoch 1 \
   --json
 
-# 6. External signer & Apple Secure Enclave v2 hardware attestation
+# 6. External signer & hardware Root of Trust attestation (Apple SE v2 / Linux TPM 2.0 & FIDO2 HID)
 veil-presign sign \
   --subject ./policy.json \
   --kind policy \
@@ -63,13 +64,29 @@ veil-presign sign \
   --signer-cmd /path/to/veil-se-signer \
   --se-public-key ./se.public.json \
   --out ./policy.envelope.json
+
+# Linux HW Root of Trust external signer with pinned key & purpose scope:
+veil-presign sign \
+  --subject ./policy.json \
+  --kind policy \
+  --layers L1,L5 \
+  --epoch 1 \
+  --key-id linux-tpm2-backup \
+  --signer-socket /run/veil-hw-signer.sock \
+  --linux-hw-public-key ./linux-hw.public.json \
+  --purpose-scope backup \
+  --attestation-out ./attestation.report.json \
+  --out ./policy.envelope.json
 # Reference stdio signer for software testing:
 # veil-presign signer-stdio --secret-key root.secret.json
 
-# 7. Automated key rotation & cross-device Kill-Switch (`KeyTrustBundleV1`)
+# 7. Automated key rotation, Kill-Switch & purpose-scoped `KeyTrustBundleV2`
+# Pass `--purpose-scope` on init/rotate to emit domain-separated `veil-presign.trust-bundle.v2`;
+# scoped v2 keys fail closed unless `verify-envelope` supplies a matching `--purpose-scope`.
 veil-presign trust init \
   --authority-secret root.secret.json \
   --device-key macbook=macbook-k1.public.json \
+  --purpose-scope backup,log_ship \
   --out trust-bundle.json
 
 veil-presign trust rotate \
@@ -77,6 +94,7 @@ veil-presign trust rotate \
   --authority-secret root.secret.json \
   --device-id macbook \
   --new-public-key macbook-k2.public.json \
+  --purpose-scope proxy_mesh \
   --grace-secs 3600 \
   --out trust-bundle.json
 
@@ -99,9 +117,14 @@ veil-presign trust verify-envelope \
   --min-bundle-epoch 1 \
   --envelope policy.envelope.json \
   --subject ./policy.json \
+  --purpose-scope backup \
   --max-offline-staleness-secs 3600 \
   --last-sync-unix 1800000000 \
   --json
+
+# 8. Read-only host hardware Root of Trust probe (TPM 2.0 / FIDO2 HID)
+veil-presign trust probe-hw
+veil-presign trust probe-hw --json
 ```
 
 ## License
