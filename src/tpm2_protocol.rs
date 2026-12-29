@@ -7,7 +7,6 @@ use crate::canonical::{ct_eq_32, decode_hex_fixed, encode_hex, sha256_bytes, val
 use crate::linux_hw_rot::LINUX_HW_PUBLIC_KEY_SCHEMA_V1;
 use crate::rotation::{read_bounded_regular_string, write_atomic_regular_file};
 use crate::types::PresignError;
-use crate::AttestationTier;
 use p256::ecdsa::{
     signature::{Signer as P256Signer, Verifier as P256Verifier},
     Signature as P256Signature, SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey,
@@ -79,6 +78,16 @@ pub const TPM_RS_PW: u32 = 0x4000_0009;
 pub const TPM_HT_PERSISTENT_MIN: u32 = 0x8100_0000;
 pub const TPM_HT_PERSISTENT_MAX: u32 = 0x81FF_FFFF;
 pub const DEFAULT_TPM2_PERSISTENT_AK_HANDLE: u32 = 0x8101_0001;
+
+/// Mandatory TCG TPM 2.0 Part 2 `TPMA_OBJECT` bits for a non-duplicable restricted signing AK.
+pub const TPMA_OBJECT_FIXED_TPM: u32 = 0x0000_0002;
+pub const TPMA_OBJECT_FIXED_PARENT: u32 = 0x0000_0010;
+pub const TPMA_OBJECT_RESTRICTED: u32 = 0x0001_0000;
+pub const TPMA_OBJECT_SIGN_ENCRYPT: u32 = 0x0004_0000;
+pub const MANDATORY_TPM2_AK_OBJECT_ATTRIBUTES: u32 = TPMA_OBJECT_FIXED_TPM
+    | TPMA_OBJECT_FIXED_PARENT
+    | TPMA_OBJECT_RESTRICTED
+    | TPMA_OBJECT_SIGN_ENCRYPT;
 
 /// Restricted, fixedTPM, fixedParent, sensitiveDataOrigin, userWithAuth, sign_encrypt.
 pub const DEFAULT_TPM2_AK_OBJECT_ATTRIBUTES: u32 = 0x0005_0072;
@@ -345,6 +354,43 @@ impl PcrSelectionSha256 {
             mask[byte_idx] |= 1u8 << bit_idx;
         }
         Self::from_mask(mask)
+    }
+
+    /// Parse a strict PCR selection specification from either comma-separated indices
+    /// (e.g. `"0,7"` or `"0,4,7"`) or a `0x`-prefixed 3-byte lowercase hex bitmask (e.g. `"0x910000"`).
+    pub fn parse_spec(spec: &str) -> Result<Self, PresignError> {
+        if spec.is_empty() {
+            return Err(PresignError::InvalidField(
+                "expected PCR selection specification must not be empty".to_owned(),
+            ));
+        }
+        if let Some(hex_mask) = spec.strip_prefix("0x") {
+            let mask = decode_hex_fixed::<3>(hex_mask, "expected_pcrs")?;
+            return Self::from_mask(mask);
+        }
+        let mut indices = Vec::new();
+        for token in spec.split(',') {
+            if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(PresignError::InvalidField(format!(
+                    "invalid PCR index token '{token}' in '{spec}' (expected comma-separated 0..=23 or 0x<6-hex-mask>)"
+                )));
+            }
+            let idx: u8 = token.parse().map_err(|_| {
+                PresignError::InvalidField(format!("PCR index '{token}' out of range 0..=23"))
+            })?;
+            if usize::from(idx) >= TPM2_PCR_COUNT {
+                return Err(PresignError::InvalidField(format!(
+                    "PCR index {idx} out of range 0..=23"
+                )));
+            }
+            if indices.contains(&idx) {
+                return Err(PresignError::InvalidField(format!(
+                    "duplicate PCR index {idx} in '{spec}'"
+                )));
+            }
+            indices.push(idx);
+        }
+        Self::from_pcr_indices(&indices)
     }
 
     pub const fn mask(&self) -> [u8; 3] {
@@ -672,6 +718,14 @@ pub fn parse_tpm2_read_public_response(
         )));
     }
     let object_attributes = pcur.read_u32()?;
+    if (object_attributes & MANDATORY_TPM2_AK_OBJECT_ATTRIBUTES)
+        != MANDATORY_TPM2_AK_OBJECT_ATTRIBUTES
+    {
+        let missing = MANDATORY_TPM2_AK_OBJECT_ATTRIBUTES & !object_attributes;
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "TPM2_ReadPublic AK object_attributes 0x{object_attributes:08x} missing mandatory restricted AK flags 0x{missing:08x} (required: fixedTPM|fixedParent|restricted|sign_encrypt)"
+        )));
+    }
     let _auth_policy = pcur.read_tpm2b(64, "authPolicy")?;
     let symmetric = pcur.read_u16()?;
     if symmetric != TPM_ALG_NULL {
@@ -1030,6 +1084,7 @@ pub struct Tpm2PublicKeyFileV1 {
     pub schema: String,
     pub key_id: String,
     pub device_id: String,
+    pub provisioned_evidence_tier: EvidenceTier,
     pub ak_public_key_sec1_hex: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistent_handle: Option<u32>,
@@ -1043,7 +1098,10 @@ pub struct PinnedTpm2AkKey {
     pub device_id: String,
     pub ak_public_key_sec1: [u8; 65],
     pub expected_pcr_digest_sha256: Option<[u8; 32]>,
+    pub provisioned_evidence_tier: EvidenceTier,
 }
+
+pub type PinnedTpm2Ak = PinnedTpm2AkKey;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tpm2QuoteVerificationReport {
@@ -1101,7 +1159,8 @@ fn decode_hex_bounded_lower(
 
 /// Fail-closed verification of a raw `TPMS_ATTEST` Quote byte buffer and P-256 `(r, s)` ECDSA
 /// signature against a pinned uncompressed SEC1 P-256 public key, expected 32-byte `extraData`,
-/// and expected 32-byte SHA-256 `pcrDigest`.
+/// expected non-empty SHA-256 `PcrSelectionSha256`, and expected 32-byte SHA-256 `pcrDigest`.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_tpm2_quote_attestation(
     tpms_attest_bytes: &[u8],
     signature_r: &[u8; 32],
@@ -1109,13 +1168,22 @@ pub fn verify_tpm2_quote_attestation(
     ak_public_key_sec1: &[u8; 65],
     expected_extra_data: &[u8; 32],
     expected_pcr_digest: &[u8; 32],
+    expected_pcr_selection: PcrSelectionSha256,
     evidence_tier: EvidenceTier,
 ) -> Result<Tpm2QuoteVerificationReport, PresignError> {
+    let _ = PcrSelectionSha256::from_mask(expected_pcr_selection.mask())?;
     let verifying_key = validate_uncompressed_p256_sec1(ak_public_key_sec1).map_err(|e| {
         PresignError::AttestationPolicyViolation(format!("invalid TPM2 AK P-256 public key: {e}"))
     })?;
 
     let attest = TpmsAttestQuote::from_bytes(tpms_attest_bytes)?;
+    if attest.quote_info.pcr_select != expected_pcr_selection {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "TPMS_ATTEST PCR selection {:?} does not match expected PCR selection {:?}",
+            attest.quote_info.pcr_select.selected_indices(),
+            expected_pcr_selection.selected_indices()
+        )));
+    }
     if attest.extra_data.len() != 32 {
         return Err(PresignError::AttestationPolicyViolation(format!(
             "TPMS_ATTEST extraData length must be 32 bytes, got {}",
@@ -1238,8 +1306,8 @@ pub fn save_tpm2_public_key_file(
     write_atomic_regular_file(path, &bytes, 0o644)
 }
 
-/// Load a pinned TPM2 P-256 public key from either `veil-tpm2-pubkey-v1` or
-/// `veil-linux-hw-pubkey-v1` (`tier == hw_tpm2`).
+/// Load a pinned TPM2 P-256 Attestation Key from `veil-tpm2-pubkey-v1` (requiring an explicit
+/// `provisioned_evidence_tier`).
 pub fn load_tpm2_public_key_file(path: &Path) -> Result<PinnedTpm2AkKey, PresignError> {
     let raw = read_bounded_regular_string(path, MAX_TPM2_FILE_BYTES)?;
     let v: serde_json::Value = serde_json::from_str(&raw)?;
@@ -1267,21 +1335,13 @@ pub fn load_tpm2_public_key_file(path: &Path) -> Result<PinnedTpm2AkKey, Presign
             device_id: parsed.device_id,
             ak_public_key_sec1: sec1,
             expected_pcr_digest_sha256: expected_pcr,
+            provisioned_evidence_tier: parsed.provisioned_evidence_tier,
         })
     } else if schema == LINUX_HW_PUBLIC_KEY_SCHEMA_V1 {
-        let pinned = crate::linux_hw_rot::load_linux_hw_public_key_file(path)?;
-        if pinned.tier != AttestationTier::HwTpm2 {
-            return Err(PresignError::AttestationPolicyViolation(format!(
-                "expected hw_tpm2 public key file, got {}",
-                pinned.tier
-            )));
-        }
-        Ok(PinnedTpm2AkKey {
-            key_id: pinned.key_id,
-            device_id: pinned.device_id,
-            ak_public_key_sec1: pinned.hw_public_key_sec1,
-            expected_pcr_digest_sha256: pinned.expected_pcr_digest_sha256,
-        })
+        Err(PresignError::AttestationPolicyViolation(
+            "legacy veil-linux-hw-pubkey-v1 lacks provisioned_evidence_tier; use veil-tpm2-pubkey-v1"
+                .to_owned(),
+        ))
     } else {
         Err(PresignError::InvalidField(format!(
             "unsupported TPM2 public key schema: {schema}"
@@ -1294,11 +1354,18 @@ pub fn verify_tpm2_quote_attestation_struct(
     pinned_key: &PinnedTpm2AkKey,
     expected_extra_data: &[u8; 32],
     expected_pcr_digest: &[u8; 32],
+    expected_pcr_selection: PcrSelectionSha256,
 ) -> Result<Tpm2QuoteVerificationReport, PresignError> {
     if attestation.schema != TPM2_QUOTE_ATTESTATION_SCHEMA_V1 {
         return Err(PresignError::AttestationPolicyViolation(format!(
             "unsupported TPM2 quote attestation schema: {}",
             attestation.schema
+        )));
+    }
+    if attestation.evidence_tier != pinned_key.provisioned_evidence_tier {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "TPM2 quote evidence_tier mismatch: claimed {}, pinned provisioned_evidence_tier {}",
+            attestation.evidence_tier, pinned_key.provisioned_evidence_tier
         )));
     }
     if let Some(ref kid) = attestation.key_id {
@@ -1346,7 +1413,8 @@ pub fn verify_tpm2_quote_attestation_struct(
         &pinned_key.ak_public_key_sec1,
         expected_extra_data,
         expected_pcr_digest,
-        attestation.evidence_tier,
+        expected_pcr_selection,
+        pinned_key.provisioned_evidence_tier,
     )
 }
 
@@ -1378,6 +1446,13 @@ pub fn tpm2_pcr_read(
     let cmd = build_tpm2_pcr_read_command(selection)?;
     let resp = transport.transmit(&cmd)?;
     let parsed = parse_tpm2_pcr_read_response(&resp)?;
+    if parsed.selection != selection {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "TPM2_PCR_Read response PCR selection {:?} does not match requested {:?}",
+            parsed.selection.selected_indices(),
+            selection.selected_indices()
+        )));
+    }
     Ok((transport.evidence_tier(), parsed))
 }
 
@@ -1400,6 +1475,18 @@ pub fn tpm2_quote(
     let cmd = build_tpm2_quote_command(sign_handle, extra_data, selection)?;
     let resp = transport.transmit(&cmd)?;
     let parsed = parse_tpm2_quote_response(&resp)?;
+    if parsed.attest.quote_info.pcr_select != selection {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "TPM2_Quote response PCR selection {:?} does not match requested {:?}",
+            parsed.attest.quote_info.pcr_select.selected_indices(),
+            selection.selected_indices()
+        )));
+    }
+    if !ct_eq_slice(&parsed.attest.extra_data, extra_data) {
+        return Err(PresignError::AttestationPolicyViolation(
+            "TPM2_Quote response extraData does not match requested extraData".to_owned(),
+        ));
+    }
     Ok((transport.evidence_tier(), parsed))
 }
 
@@ -1436,15 +1523,37 @@ pub struct ReadOnlyDeviceTpm2Probe {
 
 impl Default for ReadOnlyDeviceTpm2Probe {
     fn default() -> Self {
-        Self::new(PathBuf::from(DEFAULT_TPMRM_DEVICE_PATH))
+        Self {
+            device_path: PathBuf::from(DEFAULT_TPMRM_DEVICE_PATH),
+        }
     }
 }
 
 impl ReadOnlyDeviceTpm2Probe {
-    pub fn new(device_path: impl Into<PathBuf>) -> Self {
-        Self {
-            device_path: device_path.into(),
+    pub fn validate_tpmrm_device_path(path: &Path) -> Result<(), PresignError> {
+        let Some(raw) = path.to_str() else {
+            return Err(PresignError::UnsafeTarget(
+                "TPM2 resource-manager device path must be valid UTF-8 matching /dev/tpmrm[0-9]+"
+                    .to_owned(),
+            ));
+        };
+        let Some(suffix) = raw.strip_prefix("/dev/tpmrm") else {
+            return Err(PresignError::UnsafeTarget(format!(
+                "refusing non-tpmrm device path '{raw}' (only /dev/tpmrm[0-9]+ is permitted)"
+            )));
+        };
+        if suffix.is_empty() || suffix.len() > 10 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(PresignError::UnsafeTarget(format!(
+                "refusing invalid TPM2 resource-manager device path '{raw}' (only /dev/tpmrm[0-9]+ is permitted)"
+            )));
         }
+        Ok(())
+    }
+
+    pub fn new(device_path: impl Into<PathBuf>) -> Result<Self, PresignError> {
+        let device_path = device_path.into();
+        Self::validate_tpmrm_device_path(&device_path)?;
+        Ok(Self { device_path })
     }
 
     pub fn device_path(&self) -> &Path {
@@ -1572,6 +1681,7 @@ impl Tpm2Transport for ReadOnlyDeviceTpm2Probe {
 
     fn transmit(&mut self, command: &[u8]) -> Result<Vec<u8>, PresignError> {
         Self::validate_read_only_getcap_command(command)?;
+        Self::validate_tpmrm_device_path(&self.device_path)?;
 
         let meta = fs::symlink_metadata(&self.device_path).map_err(|e| {
             PresignError::UnsafeTarget(format!(
@@ -1923,6 +2033,7 @@ impl SoftwareTpm2ReferenceDevice {
             schema: TPM2_PUBLIC_KEY_SCHEMA_V1.to_owned(),
             key_id: key_id.into(),
             device_id: device_id.into(),
+            provisioned_evidence_tier: EvidenceTier::Tier3SoftwareReference,
             ak_public_key_sec1_hex: encode_hex(&self.ak_public_key_sec1()),
             persistent_handle: Some(self.ak_handle),
             expected_pcr_digest_sha256: selection.map(|s| encode_hex(&self.pcr_digest(s))),
@@ -1940,6 +2051,7 @@ impl SoftwareTpm2ReferenceDevice {
             device_id: device_id.into(),
             ak_public_key_sec1: self.ak_public_key_sec1(),
             expected_pcr_digest_sha256: selection.map(|s| self.pcr_digest(s)),
+            provisioned_evidence_tier: EvidenceTier::Tier3SoftwareReference,
         }
     }
 
@@ -2160,5 +2272,192 @@ impl Tpm2Transport for SoftwareTpm2ReferenceDevice {
             TPM2_CC_QUOTE => self.handle_quote(hdr.tag, payload),
             _ => Ok(Self::build_error_response(TPM_RC_COMMAND_CODE)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_read_public_frame_with_attrs(sec1: &[u8; 65], attrs: u32) -> Vec<u8> {
+        let tpmt = serialize_p256_tpmt_public(sec1, attrs);
+        let name = compute_tpm2_object_name(&tpmt);
+        let mut qn = Vec::with_capacity(34);
+        qn.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
+        qn.extend_from_slice(&sha256_bytes(&name));
+        let mut body = Vec::new();
+        push_tpm2b(&mut body, &tpmt, 512, "outPublic").unwrap();
+        push_tpm2b(&mut body, &name, MAX_TPM2B_NAME_BYTES, "name").unwrap();
+        push_tpm2b(&mut body, &qn, MAX_TPM2B_NAME_BYTES, "qualifiedName").unwrap();
+        finalize_tpm2_frame(TPM_ST_NO_SESSIONS, TPM_RC_SUCCESS, &body).unwrap()
+    }
+
+    #[test]
+    fn parse_read_public_enforces_mandatory_restricted_ak_object_attributes() {
+        let dev = SoftwareTpm2ReferenceDevice::from_deterministic_seed(
+            [0x19; 32],
+            DEFAULT_TPM2_PERSISTENT_AK_HANDLE,
+            [[0xaa; 32]; TPM2_PCR_COUNT],
+        )
+        .unwrap();
+        let sec1 = dev.ak_public_key_sec1();
+
+        // Valid restricted AK succeeds.
+        let ok_frame = build_read_public_frame_with_attrs(&sec1, DEFAULT_TPM2_AK_OBJECT_ATTRIBUTES);
+        assert!(parse_tpm2_read_public_response(&ok_frame).is_ok());
+
+        // Clearing any mandatory bit (FIXED_TPM, FIXED_PARENT, RESTRICTED, SIGN_ENCRYPT) fails closed.
+        for missing_flag in [
+            TPMA_OBJECT_RESTRICTED,
+            TPMA_OBJECT_FIXED_TPM,
+            TPMA_OBJECT_FIXED_PARENT,
+            TPMA_OBJECT_SIGN_ENCRYPT,
+        ] {
+            let bad_attrs = DEFAULT_TPM2_AK_OBJECT_ATTRIBUTES & !missing_flag;
+            let bad_frame = build_read_public_frame_with_attrs(&sec1, bad_attrs);
+            let err = parse_tpm2_read_public_response(&bad_frame).unwrap_err();
+            assert!(
+                err.to_string().contains("object_attributes"),
+                "expected object_attributes failure for missing 0x{missing_flag:08x}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn readonly_device_probe_strictly_accepts_only_dev_tpmrm_digits() {
+        assert!(ReadOnlyDeviceTpm2Probe::new("/dev/tpmrm0").is_ok());
+        assert!(ReadOnlyDeviceTpm2Probe::new("/dev/tpmrm1").is_ok());
+        assert!(ReadOnlyDeviceTpm2Probe::new("/dev/tpmrm12").is_ok());
+
+        for forbidden in [
+            "/dev/watchdog",
+            "/dev/watchdog0",
+            "/dev/kmsg",
+            "/dev/mem",
+            "/dev/null",
+            "/dev/tpm0",
+            "/dev/tpmrm",
+            "/dev/tpmrm0/",
+            "/dev/tpmrm0a",
+            "/dev/../dev/tpmrm0",
+            "/tmp/tpmrm0",
+            "dev/tpmrm0",
+            "",
+        ] {
+            let err = ReadOnlyDeviceTpm2Probe::new(forbidden).unwrap_err();
+            assert!(
+                matches!(err, PresignError::UnsafeTarget(_)),
+                "path '{forbidden}' must be rejected as UnsafeTarget, got {err:?}"
+            );
+        }
+    }
+
+    struct SpoofingTpm2Transport {
+        inner: SoftwareTpm2ReferenceDevice,
+        spoof_pcr_sel: Option<PcrSelectionSha256>,
+        spoof_extra_data: Option<[u8; 32]>,
+    }
+
+    impl Tpm2Transport for SpoofingTpm2Transport {
+        fn evidence_tier(&self) -> EvidenceTier {
+            EvidenceTier::Tier3SoftwareReference
+        }
+
+        fn transmit(&mut self, command: &[u8]) -> Result<Vec<u8>, PresignError> {
+            let hdr = Tpm2Header::parse_exact_frame(command)?;
+            if hdr.code == TPM2_CC_PCR_READ {
+                if let Some(other_sel) = self.spoof_pcr_sel {
+                    let forged_cmd = build_tpm2_pcr_read_command(other_sel)?;
+                    return self.inner.transmit(&forged_cmd);
+                }
+            } else if hdr.code == TPM2_CC_QUOTE {
+                let sel = self
+                    .spoof_pcr_sel
+                    .unwrap_or_else(|| PcrSelectionSha256::from_pcr_indices(&[0]).unwrap());
+                let extra = self.spoof_extra_data.unwrap_or([0x42; 32]);
+                let forged_cmd =
+                    build_tpm2_quote_command(self.inner.persistent_ak_handle(), &extra, sel)?;
+                return self.inner.transmit(&forged_cmd);
+            }
+            self.inner.transmit(command)
+        }
+    }
+
+    #[test]
+    fn tpm2_pcr_read_and_quote_reject_response_selection_or_extradata_substitution() {
+        let mut pcrs = [[0u8; 32]; TPM2_PCR_COUNT];
+        // Make PCR 0 and PCR 8 have identical 32-byte digests!
+        let identical = sha256_bytes(b"identical-pcr-value");
+        pcrs[0] = identical;
+        pcrs[8] = identical;
+
+        let inner = SoftwareTpm2ReferenceDevice::from_deterministic_seed(
+            [0x23; 32],
+            DEFAULT_TPM2_PERSISTENT_AK_HANDLE,
+            pcrs,
+        )
+        .unwrap();
+        let req_sel = PcrSelectionSha256::from_pcr_indices(&[0]).unwrap();
+        let spoof_sel = PcrSelectionSha256::from_pcr_indices(&[8]).unwrap();
+        assert_eq!(
+            compute_pcr_composite_sha256(&pcrs, &req_sel),
+            compute_pcr_composite_sha256(&pcrs, &spoof_sel)
+        );
+
+        // 1. tpm2_pcr_read rejects response carrying PCR [8] when PCR [0] was requested
+        let mut rogue_pcr = SpoofingTpm2Transport {
+            inner,
+            spoof_pcr_sel: Some(spoof_sel),
+            spoof_extra_data: None,
+        };
+        let pcr_read_err = tpm2_pcr_read(&mut rogue_pcr, req_sel).unwrap_err();
+        assert!(pcr_read_err.to_string().contains("PCR selection"));
+
+        // 2. tpm2_quote rejects response carrying PCR [8] when PCR [0] was requested
+        let extra = [0x42; 32];
+        let quote_sel_err = tpm2_quote(
+            &mut rogue_pcr,
+            DEFAULT_TPM2_PERSISTENT_AK_HANDLE,
+            &extra,
+            req_sel,
+        )
+        .unwrap_err();
+        assert!(quote_sel_err.to_string().contains("PCR selection"));
+
+        // 3. tpm2_quote rejects response carrying wrong extraData even when PCR selection matches
+        rogue_pcr.spoof_pcr_sel = Some(req_sel);
+        rogue_pcr.spoof_extra_data = Some([0x99; 32]);
+        let quote_extra_err = tpm2_quote(
+            &mut rogue_pcr,
+            DEFAULT_TPM2_PERSISTENT_AK_HANDLE,
+            &extra,
+            req_sel,
+        )
+        .unwrap_err();
+        assert!(quote_extra_err.to_string().contains("extraData"));
+
+        // 4. verify_tpm2_quote_attestation rejects signed quote over PCR [8] when expected_pcr_selection is PCR [0]
+        // EVEN THOUGH expected_pcr_digest is byte-for-byte identical!
+        let mut clean_dev = rogue_pcr.inner;
+        let (_, quote_pcr8) = tpm2_quote(
+            &mut clean_dev,
+            DEFAULT_TPM2_PERSISTENT_AK_HANDLE,
+            &extra,
+            spoof_sel,
+        )
+        .unwrap();
+        let expected_digest = compute_pcr_composite_sha256(&pcrs, &req_sel);
+        let wrong_idx_err = verify_tpm2_quote_attestation(
+            &quote_pcr8.tpms_attest_bytes,
+            &quote_pcr8.signature_r,
+            &quote_pcr8.signature_s,
+            &clean_dev.ak_public_key_sec1(),
+            &extra,
+            &expected_digest,
+            req_sel,
+            EvidenceTier::Tier3SoftwareReference,
+        )
+        .unwrap_err();
+        assert!(wrong_idx_err.to_string().contains("PCR selection"));
     }
 }

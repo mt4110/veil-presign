@@ -224,6 +224,7 @@ fn tpm2_command_framing_software_ref_and_loopback_socket_swtpm_end_to_end() {
         &expected_ak_sec1,
         &extra_data,
         &expected_pcr_digest,
+        pcr_sel,
         quote_tier,
     )
     .unwrap();
@@ -268,6 +269,7 @@ fn tpm2_command_framing_software_ref_and_loopback_socket_swtpm_end_to_end() {
             &expected_ak_sec1,
             &extra_data,
             &expected_pcr_digest,
+            pcr_sel,
             utier,
         )
         .is_ok());
@@ -306,6 +308,7 @@ fn tpm2_rejects_pcr_1bit_tamper_extradata_mismatch_bad_magic_trailing_bytes_over
         &ak_sec1,
         &extra_data,
         &flipped_expected_pcr,
+        pcr_sel,
         EvidenceTier::Tier3SoftwareReference,
     )
     .is_err());
@@ -328,6 +331,7 @@ fn tpm2_rejects_pcr_1bit_tamper_extradata_mismatch_bad_magic_trailing_bytes_over
         &ak_sec1,
         &extra_data,
         &baseline_pcr_digest,
+        pcr_sel,
         EvidenceTier::Tier3SoftwareReference,
     )
     .unwrap_err();
@@ -343,6 +347,7 @@ fn tpm2_rejects_pcr_1bit_tamper_extradata_mismatch_bad_magic_trailing_bytes_over
         &ak_sec1,
         &wrong_extra,
         &baseline_pcr_digest,
+        pcr_sel,
         EvidenceTier::Tier3SoftwareReference,
     )
     .is_err());
@@ -403,6 +408,7 @@ fn tpm2_rejects_pcr_1bit_tamper_extradata_mismatch_bad_magic_trailing_bytes_over
         &ak_sec1,
         &extra_data,
         &baseline_pcr_digest,
+        pcr_sel,
         EvidenceTier::Tier3SoftwareReference,
     )
     .unwrap_err();
@@ -425,11 +431,17 @@ fn tpm2_rejects_pcr_1bit_tamper_extradata_mismatch_bad_magic_trailing_bytes_over
     assert!(tpm2_get_capability(&mut sock, TPM_CAP_TPM_PROPERTIES, TPM_PT_FIXED, 4).is_err());
     rogue_srv.join().unwrap();
 
-    // 10. ReadOnlyDeviceTpm2Probe refuses non-GetCapability commands before I/O and never writes regular files
+    // 10. ReadOnlyDeviceTpm2Probe restricts paths strictly to /dev/tpmrm[0-9]+ and refuses non-GetCapability commands before I/O
     let dir = tempfile::tempdir().unwrap();
     let fake_dev = dir.path().join("fake-tpmrm0");
     fs::write(&fake_dev, b"untouched-sentinel").unwrap();
-    let mut ro_probe = ReadOnlyDeviceTpm2Probe::new(&fake_dev);
+    assert!(ReadOnlyDeviceTpm2Probe::new(&fake_dev).is_err());
+    assert!(ReadOnlyDeviceTpm2Probe::new("/dev/watchdog").is_err());
+    assert!(ReadOnlyDeviceTpm2Probe::new("/dev/kmsg").is_err());
+    assert!(ReadOnlyDeviceTpm2Probe::new("/dev/tpm0").is_err());
+    assert_eq!(fs::read(&fake_dev).unwrap(), b"untouched-sentinel");
+
+    let mut ro_probe = ReadOnlyDeviceTpm2Probe::new("/dev/tpmrm9999").unwrap();
     assert_eq!(
         ro_probe.evidence_tier(),
         EvidenceTier::Tier1PhysicalHardware
@@ -447,7 +459,6 @@ fn tpm2_rejects_pcr_1bit_tamper_extradata_mismatch_bad_magic_trailing_bytes_over
     let cap_rep = ro_probe.probe_capabilities();
     assert!(!cap_rep.accessible);
     assert_eq!(cap_rep.evidence_tier, None);
-    assert_eq!(fs::read(&fake_dev).unwrap(), b"untouched-sentinel");
 }
 
 #[test]
@@ -772,37 +783,28 @@ fn cross_device_heterogeneous_rot_trust_chain_mutual_verify_scope_isolation_and_
             device_id: "mac-mini-01".to_owned(),
             pinned: se_pinned,
             purpose_scopes: se_scopes,
-            allowed_evidence_tiers: vec![EvidenceTier::Tier1PhysicalHardware],
+            provisioned_evidence_tier: EvidenceTier::Tier1PhysicalHardware,
         },
         HeterogeneousDevicePin::Tpm2Quote {
             device_id: "hp-ubuntu-01".to_owned(),
             key_id: "hp-ubuntu-tpm2-k1".to_owned(),
             ak_public_key_sec1: ak_sec1,
             expected_pcr_digest_sha256: expected_pcr_digest,
-            required_pcr_selection: Some(pcr_sel),
+            expected_pcr_selection: pcr_sel,
             purpose_scopes: tpm_scopes.clone(),
-            allowed_evidence_tiers: vec![
-                EvidenceTier::Tier1PhysicalHardware,
-                EvidenceTier::Tier2IsolatedEmulator,
-            ],
+            provisioned_evidence_tier: EvidenceTier::Tier2IsolatedEmulator,
         },
         HeterogeneousDevicePin::Fido2 {
             device_id: "yubikey-ops-01".to_owned(),
             pinned: fido_auth.pinned_key(1),
             expected_rp_id: "veil.fleet.local".to_owned(),
             require_uv: true,
-            allowed_evidence_tiers: vec![
-                EvidenceTier::Tier1PhysicalHardware,
-                EvidenceTier::Tier3SoftwareReference,
-            ],
+            provisioned_evidence_tier: EvidenceTier::Tier3SoftwareReference,
         },
         HeterogeneousDevicePin::Piv {
             device_id: "piv-smartcard-01".to_owned(),
             pinned: piv_card.pinned_key(1),
-            allowed_evidence_tiers: vec![
-                EvidenceTier::Tier1PhysicalHardware,
-                EvidenceTier::Tier3SoftwareReference,
-            ],
+            provisioned_evidence_tier: EvidenceTier::Tier3SoftwareReference,
         },
     ])
     .unwrap();
@@ -1192,6 +1194,8 @@ fn cli_tpm2_quote_verify_fido2_verify_and_probe_hw_tpm2_cap() {
             &encode_hex(&extra_data),
             "--expected-pcr-digest-hex",
             &encode_hex(&expected_pcr),
+            "--expected-pcrs",
+            "0,4,7",
             "--json",
         ])
         .output()
@@ -1210,6 +1214,64 @@ fn cli_tpm2_quote_verify_fido2_verify_and_probe_hw_tpm2_cap() {
     );
     assert_eq!(parsed_quote.pcr_indices, vec![0, 4, 7]);
 
+    // Also accepts 0x-prefixed 3-byte mask hex (PCR 0|4|7 -> byte0 = 0x91 -> 0x910000)
+    let out_quote_mask = Command::new(bin())
+        .args([
+            "trust",
+            "tpm2-quote-verify",
+            "--attestation",
+            attest_path.to_str().unwrap(),
+            "--public-key",
+            tpm_pk_path.to_str().unwrap(),
+            "--expected-extra-data-hex",
+            &encode_hex(&extra_data),
+            "--expected-pcr-digest-hex",
+            &encode_hex(&expected_pcr),
+            "--expected-pcrs",
+            "0x910000",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_quote_mask.status.success());
+
+    // Missing --expected-pcrs MUST fail closed
+    let out_quote_missing_pcrs = Command::new(bin())
+        .args([
+            "trust",
+            "tpm2-quote-verify",
+            "--attestation",
+            attest_path.to_str().unwrap(),
+            "--public-key",
+            tpm_pk_path.to_str().unwrap(),
+            "--expected-extra-data-hex",
+            &encode_hex(&extra_data),
+            "--expected-pcr-digest-hex",
+            &encode_hex(&expected_pcr),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_quote_missing_pcrs.status.success());
+
+    // Mismatched --expected-pcrs MUST fail closed
+    let out_quote_wrong_pcrs = Command::new(bin())
+        .args([
+            "trust",
+            "tpm2-quote-verify",
+            "--attestation",
+            attest_path.to_str().unwrap(),
+            "--public-key",
+            tpm_pk_path.to_str().unwrap(),
+            "--expected-extra-data-hex",
+            &encode_hex(&extra_data),
+            "--expected-pcr-digest-hex",
+            &encode_hex(&expected_pcr),
+            "--expected-pcrs",
+            "0,7",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_quote_wrong_pcrs.status.success());
+
     let mut wrong_pcr = expected_pcr;
     wrong_pcr[0] ^= 0x01;
     let out_quote_bad = Command::new(bin())
@@ -1224,6 +1286,8 @@ fn cli_tpm2_quote_verify_fido2_verify_and_probe_hw_tpm2_cap() {
             &encode_hex(&extra_data),
             "--expected-pcr-digest-hex",
             &encode_hex(&wrong_pcr),
+            "--expected-pcrs",
+            "0,4,7",
         ])
         .output()
         .unwrap();
@@ -1315,4 +1379,544 @@ fn cli_tpm2_quote_verify_fido2_verify_and_probe_hw_tpm2_cap() {
         assert_eq!(cap.evidence_tier, None);
         assert!(cap.failure_reason.is_some());
     }
+}
+
+#[test]
+fn evidence_tier_json_upgrade_spoofing_fails_closed_on_both_pin_and_cryptographic_signature() {
+    let now = 1_860_000_000u64;
+    let ttl = 86_400u64;
+    let authority_kp = generate_keypair("tier-spoof-authority").unwrap();
+    let authority_trusted = vec![TrustedKey {
+        key_id: authority_kp.key_id.clone(),
+        verifying_key: authority_kp.verifying_key,
+    }];
+
+    // 1. Tier 2 (SocketTpm2Transport / swtpm) TPM2 Quote JSON rewritten to tier1_physical_hardware
+    let tpm2_ed_sk = EdSigningKey::from_bytes(&[0xa1; 32]);
+    let tpm3_ed_sk = EdSigningKey::from_bytes(&[0xa2; 32]);
+    let fido_ed_sk = EdSigningKey::from_bytes(&[0xa3; 32]);
+    let piv_ed_sk = EdSigningKey::from_bytes(&[0xa4; 32]);
+
+    let scopes = vec!["backup".to_owned()];
+    let pcrs = sample_pcrs();
+    let pcr_sel = PcrSelectionSha256::from_pcr_indices(&[0, 7]).unwrap();
+    let expected_pcr = compute_pcr_composite_sha256(&pcrs, &pcr_sel);
+
+    let swtpm_dev = Arc::new(Mutex::new(
+        SoftwareTpm2ReferenceDevice::from_deterministic_seed(
+            [0xb1; 32],
+            DEFAULT_TPM2_PERSISTENT_AK_HANDLE,
+            pcrs,
+        )
+        .unwrap(),
+    ));
+    let tpm2_ak = swtpm_dev.lock().unwrap().ak_public_key_sec1();
+
+    let mut tpm3_dev = SoftwareTpm2ReferenceDevice::from_deterministic_seed(
+        [0xb2; 32],
+        DEFAULT_TPM2_PERSISTENT_AK_HANDLE,
+        pcrs,
+    )
+    .unwrap();
+    let tpm3_ak = tpm3_dev.ak_public_key_sec1();
+
+    let fido_auth = SoftwareFido2Authenticator::from_deterministic_seed(
+        "fido-tier3-k1",
+        "fido-tier3-dev1",
+        "veil.tier.local",
+        [0xb3; 32],
+        scopes.clone(),
+    )
+    .unwrap();
+    let piv_card = SoftwarePivReferenceCard::from_deterministic_seed(
+        "piv-tier3-k1",
+        "piv-tier3-dev1",
+        PivSlot::DigitalSignature,
+        [0xb4; 32],
+        scopes.clone(),
+    )
+    .unwrap();
+
+    let bundle_v2: KeyTrustBundleV2 = init_trust_bundle(
+        &authority_kp.key_id,
+        &authority_kp.signing_key,
+        vec![
+            ManagedDeviceKey {
+                key_id: "tpm-tier2-k1".to_owned(),
+                device_id: "tpm-tier2-dev1".to_owned(),
+                public_key_hex: encode_hex(tpm2_ed_sk.verifying_key().as_bytes()),
+                not_before_unix: now,
+                not_after_unix: now + ttl,
+                grace_until_unix: None,
+                rotated_from_key_id: None,
+                purpose_scopes: scopes.clone(),
+            },
+            ManagedDeviceKey {
+                key_id: "tpm-tier3-k1".to_owned(),
+                device_id: "tpm-tier3-dev1".to_owned(),
+                public_key_hex: encode_hex(tpm3_ed_sk.verifying_key().as_bytes()),
+                not_before_unix: now,
+                not_after_unix: now + ttl,
+                grace_until_unix: None,
+                rotated_from_key_id: None,
+                purpose_scopes: scopes.clone(),
+            },
+            ManagedDeviceKey {
+                key_id: "fido-tier3-k1".to_owned(),
+                device_id: "fido-tier3-dev1".to_owned(),
+                public_key_hex: encode_hex(fido_ed_sk.verifying_key().as_bytes()),
+                not_before_unix: now,
+                not_after_unix: now + ttl,
+                grace_until_unix: None,
+                rotated_from_key_id: None,
+                purpose_scopes: scopes.clone(),
+            },
+            ManagedDeviceKey {
+                key_id: "piv-tier3-k1".to_owned(),
+                device_id: "piv-tier3-dev1".to_owned(),
+                public_key_hex: encode_hex(piv_ed_sk.verifying_key().as_bytes()),
+                not_before_unix: now,
+                not_after_unix: now + ttl,
+                grace_until_unix: None,
+                rotated_from_key_id: None,
+                purpose_scopes: scopes.clone(),
+            },
+        ],
+        now,
+    )
+    .unwrap();
+
+    let subj = sha256_bytes(b"tier-spoof-protected-payload");
+    let mk_req = |key_id: &str| SignRequest {
+        subject_kind: SubjectKind::Migration,
+        subject_sha256: subj,
+        target_layers: vec![DefenseLayer::L2],
+        host_binding: None,
+        monotonic_epoch: 1,
+        issued_at_unix: now,
+        expires_at_unix: now + 3600,
+        signer_key_id: key_id.to_owned(),
+        cosign_bundle_sha256: None,
+    };
+
+    let (addr, srv) = spawn_mock_swtpm_tcp_server(Arc::clone(&swtpm_dev), 1);
+    let mut sock = SocketTpm2Transport::connect_tcp(addr, DEFAULT_TPM2_SOCKET_TIMEOUT_MS).unwrap();
+    let (env_tpm2, evid_tpm2) = sign_envelope_with_tpm2_quote(
+        &mk_req("tpm-tier2-k1"),
+        &tpm2_ed_sk,
+        "tpm-tier2-dev1",
+        &scopes,
+        &mut sock,
+        DEFAULT_TPM2_PERSISTENT_AK_HANDLE,
+        &tpm2_ak,
+        pcr_sel,
+    )
+    .unwrap();
+    srv.join().unwrap();
+
+    let (env_tpm3, evid_tpm3) = sign_envelope_with_tpm2_quote(
+        &mk_req("tpm-tier3-k1"),
+        &tpm3_ed_sk,
+        "tpm-tier3-dev1",
+        &scopes,
+        &mut tpm3_dev,
+        DEFAULT_TPM2_PERSISTENT_AK_HANDLE,
+        &tpm3_ak,
+        pcr_sel,
+    )
+    .unwrap();
+    let (env_fido3, evid_fido3) =
+        sign_envelope_with_fido2_assertion(&mk_req("fido-tier3-k1"), &fido_ed_sk, &fido_auth, true)
+            .unwrap();
+    let (env_piv3, evid_piv3) =
+        sign_envelope_with_piv_assertion(&mk_req("piv-tier3-k1"), &piv_ed_sk, &piv_card).unwrap();
+
+    // Rewrite `"evidence_tier"` in serialized JSON to `"tier1_physical_hardware"` for all 4!
+    let spoof_to_tier1 =
+        |evid: &HeterogeneousRoTEvidence, from: &str| -> HeterogeneousRoTEvidence {
+            let raw = serde_json::to_string(evid).unwrap();
+            assert!(raw.contains(from), "expected {from} in {raw}");
+            let rewritten = raw.replace(from, "tier1_physical_hardware");
+            serde_json::from_str(&rewritten).unwrap()
+        };
+    let spoofed_tpm2 = spoof_to_tier1(&evid_tpm2, "tier2_isolated_emulator");
+    let spoofed_tpm3 = spoof_to_tier1(&evid_tpm3, "tier3_software_reference");
+    let spoofed_fido3 = spoof_to_tier1(&evid_fido3, "tier3_software_reference");
+    let spoofed_piv3 = spoof_to_tier1(&evid_piv3, "tier3_software_reference");
+
+    let base_opts = VerifyOptions {
+        now_unix: now + 5,
+        min_monotonic_epoch: 1,
+        expected_subject_kind: None,
+        required_layer: None,
+        host_context: None,
+        expected_cosign_bundle_sha256: None,
+        trusted_keys: vec![],
+    };
+
+    // Gate A: Pin tier verification rejects every upgraded JSON claim when pinned at true tier!
+    let honest_verifier = HeterogeneousTrustVerifier::new(vec![
+        HeterogeneousDevicePin::Tpm2Quote {
+            device_id: "tpm-tier2-dev1".to_owned(),
+            key_id: "tpm-tier2-k1".to_owned(),
+            ak_public_key_sec1: tpm2_ak,
+            expected_pcr_digest_sha256: expected_pcr,
+            expected_pcr_selection: pcr_sel,
+            purpose_scopes: scopes.clone(),
+            provisioned_evidence_tier: EvidenceTier::Tier2IsolatedEmulator,
+        },
+        HeterogeneousDevicePin::Tpm2Quote {
+            device_id: "tpm-tier3-dev1".to_owned(),
+            key_id: "tpm-tier3-k1".to_owned(),
+            ak_public_key_sec1: tpm3_ak,
+            expected_pcr_digest_sha256: expected_pcr,
+            expected_pcr_selection: pcr_sel,
+            purpose_scopes: scopes.clone(),
+            provisioned_evidence_tier: EvidenceTier::Tier3SoftwareReference,
+        },
+        HeterogeneousDevicePin::Fido2 {
+            device_id: "fido-tier3-dev1".to_owned(),
+            pinned: fido_auth.pinned_key(1),
+            expected_rp_id: "veil.tier.local".to_owned(),
+            require_uv: true,
+            provisioned_evidence_tier: EvidenceTier::Tier3SoftwareReference,
+        },
+        HeterogeneousDevicePin::Piv {
+            device_id: "piv-tier3-dev1".to_owned(),
+            pinned: piv_card.pinned_key(1),
+            provisioned_evidence_tier: EvidenceTier::Tier3SoftwareReference,
+        },
+    ])
+    .unwrap();
+
+    for (env, honest_ev, spoof_ev) in [
+        (&env_tpm2, &evid_tpm2, &spoofed_tpm2),
+        (&env_tpm3, &evid_tpm3, &spoofed_tpm3),
+        (&env_fido3, &evid_fido3, &spoofed_fido3),
+        (&env_piv3, &evid_piv3, &spoofed_piv3),
+    ] {
+        assert!(honest_verifier
+            .verify_envelope(
+                &bundle_v2,
+                &authority_trusted,
+                1,
+                env,
+                honest_ev,
+                &subj,
+                &base_opts,
+                None,
+                "backup",
+            )
+            .is_ok());
+        let err = honest_verifier
+            .verify_envelope(
+                &bundle_v2,
+                &authority_trusted,
+                1,
+                env,
+                spoof_ev,
+                &subj,
+                &base_opts,
+                None,
+                "backup",
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("does not match pinned provisioned_evidence_tier"),
+            "expected pin tier rejection, got: {err}"
+        );
+    }
+
+    // Gate B: Cryptographic commitment of evidence_tier ALSO rejects every upgraded JSON claim
+    // EVEN IF the pins themselves were misconfigured with Tier1PhysicalHardware!
+    let mut tier1_fido_pin = fido_auth.pinned_key(1);
+    tier1_fido_pin.provisioned_evidence_tier = EvidenceTier::Tier1PhysicalHardware;
+    let mut tier1_piv_pin = piv_card.pinned_key(1);
+    tier1_piv_pin.provisioned_evidence_tier = EvidenceTier::Tier1PhysicalHardware;
+
+    let tier1_pinned_verifier = HeterogeneousTrustVerifier::new(vec![
+        HeterogeneousDevicePin::Tpm2Quote {
+            device_id: "tpm-tier2-dev1".to_owned(),
+            key_id: "tpm-tier2-k1".to_owned(),
+            ak_public_key_sec1: tpm2_ak,
+            expected_pcr_digest_sha256: expected_pcr,
+            expected_pcr_selection: pcr_sel,
+            purpose_scopes: scopes.clone(),
+            provisioned_evidence_tier: EvidenceTier::Tier1PhysicalHardware,
+        },
+        HeterogeneousDevicePin::Tpm2Quote {
+            device_id: "tpm-tier3-dev1".to_owned(),
+            key_id: "tpm-tier3-k1".to_owned(),
+            ak_public_key_sec1: tpm3_ak,
+            expected_pcr_digest_sha256: expected_pcr,
+            expected_pcr_selection: pcr_sel,
+            purpose_scopes: scopes.clone(),
+            provisioned_evidence_tier: EvidenceTier::Tier1PhysicalHardware,
+        },
+        HeterogeneousDevicePin::Fido2 {
+            device_id: "fido-tier3-dev1".to_owned(),
+            pinned: tier1_fido_pin.clone(),
+            expected_rp_id: "veil.tier.local".to_owned(),
+            require_uv: true,
+            provisioned_evidence_tier: EvidenceTier::Tier1PhysicalHardware,
+        },
+        HeterogeneousDevicePin::Piv {
+            device_id: "piv-tier3-dev1".to_owned(),
+            pinned: tier1_piv_pin,
+            provisioned_evidence_tier: EvidenceTier::Tier1PhysicalHardware,
+        },
+    ])
+    .unwrap();
+
+    for (env, spoof_ev) in [
+        (&env_tpm2, &spoofed_tpm2),
+        (&env_tpm3, &spoofed_tpm3),
+        (&env_fido3, &spoofed_fido3),
+        (&env_piv3, &spoofed_piv3),
+    ] {
+        assert!(tier1_pinned_verifier
+            .verify_envelope(
+                &bundle_v2,
+                &authority_trusted,
+                1,
+                env,
+                spoof_ev,
+                &subj,
+                &base_opts,
+                None,
+                "backup",
+            )
+            .is_err());
+    }
+
+    // Even if an attacker ALSO rewrites `extraData` in TPMS_ATTEST (for Tier 2 TPM2) or
+    // `client_data_hash_hex` (for Tier 3 FIDO2) to match the Tier 1 binding digest, the
+    // underlying hardware P-256 ECDSA signature verification fails closed!
+    if let HeterogeneousRoTEvidence::Tpm2Quote { mut attestation } = spoofed_tpm2 {
+        let ed_pub = tpm2_ed_sk.verifying_key().to_bytes();
+        let ed_sig = decode_hex_fixed::<64>(&env_tpm2.signature_hex, "sig").unwrap();
+        let cmsg = canonical_signing_bytes(&env_tpm2.payload()).unwrap();
+        let tier1_extra = veil_presign::tpm2_quote_envelope_extra_data(
+            EvidenceTier::Tier1PhysicalHardware,
+            "tpm-tier2-k1",
+            "tpm-tier2-dev1",
+            &ed_pub,
+            &sha256_bytes(&cmsg),
+            &ed_sig,
+            &tpm2_ak,
+            &scopes,
+        )
+        .unwrap();
+        let raw_tpms = (0..attestation.tpms_attest_hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&attestation.tpms_attest_hex[i..i + 2], 16).unwrap())
+            .collect::<Vec<u8>>();
+        let mut parsed_tpms = TpmsAttestQuote::from_bytes(&raw_tpms).unwrap();
+        parsed_tpms.extra_data = tier1_extra.to_vec();
+        attestation.tpms_attest_hex = encode_hex(&parsed_tpms.to_bytes().unwrap());
+        let sig_err = tier1_pinned_verifier
+            .verify_envelope(
+                &bundle_v2,
+                &authority_trusted,
+                1,
+                &env_tpm2,
+                &HeterogeneousRoTEvidence::Tpm2Quote { attestation },
+                &subj,
+                &base_opts,
+                None,
+                "backup",
+            )
+            .unwrap_err();
+        assert!(sig_err
+            .to_string()
+            .contains("signature verification failed"));
+    }
+
+    if let HeterogeneousRoTEvidence::Fido2Assertion { mut assertion } = spoofed_fido3 {
+        let ed_pub = fido_ed_sk.verifying_key().to_bytes();
+        let ed_sig = decode_hex_fixed::<64>(&env_fido3.signature_hex, "sig").unwrap();
+        let cmsg = canonical_signing_bytes(&env_fido3.payload()).unwrap();
+        let tier1_chash = veil_presign::fido2_envelope_client_data_hash(
+            EvidenceTier::Tier1PhysicalHardware,
+            "fido-tier3-k1",
+            "fido-tier3-dev1",
+            "veil.tier.local",
+            &ed_pub,
+            &sha256_bytes(&cmsg),
+            &ed_sig,
+            &fido_auth.public_key_sec1(),
+            &scopes,
+        )
+        .unwrap();
+        assertion.client_data_hash_hex = encode_hex(&tier1_chash);
+        let sig_err = verify_fido2_assertion(
+            &assertion,
+            &tier1_fido_pin,
+            "veil.tier.local",
+            &tier1_chash,
+            true,
+        )
+        .unwrap_err();
+        assert!(sig_err
+            .to_string()
+            .contains("signature verification failed"));
+    }
+}
+
+#[test]
+fn heterogeneous_verifier_enforces_exact_assertion_purpose_scopes_equality_with_bundle() {
+    let now = 1_865_000_000u64;
+    let authority_kp = generate_keypair("scope-eq-authority").unwrap();
+    let authority_trusted = vec![TrustedKey {
+        key_id: authority_kp.key_id.clone(),
+        verifying_key: authority_kp.verifying_key,
+    }];
+
+    // Bundle and pin grant ["admin", "breakglass"], while authenticator only asserts subset ["breakglass"].
+    let full_scopes = vec!["admin".to_owned(), "breakglass".to_owned()];
+    let subset_scopes = vec!["breakglass".to_owned()];
+
+    let fido_ed_sk = EdSigningKey::from_bytes(&[0xd1; 32]);
+    let fido_subset_auth = SoftwareFido2Authenticator::from_deterministic_seed(
+        "fido-sub-k1",
+        "fido-sub-dev1",
+        "veil.scope.local",
+        [0xd2; 32],
+        subset_scopes.clone(),
+    )
+    .unwrap();
+    let mut fido_full_pin = fido_subset_auth.pinned_key(1);
+    fido_full_pin.purpose_scopes = full_scopes.clone();
+
+    let piv_ed_sk = EdSigningKey::from_bytes(&[0xd3; 32]);
+    let piv_subset_card = SoftwarePivReferenceCard::from_deterministic_seed(
+        "piv-sub-k1",
+        "piv-sub-dev1",
+        PivSlot::Authentication,
+        [0xd4; 32],
+        subset_scopes,
+    )
+    .unwrap();
+    let mut piv_full_pin = piv_subset_card.pinned_key(1);
+    piv_full_pin.purpose_scopes = full_scopes.clone();
+
+    let bundle_v2: KeyTrustBundleV2 = init_trust_bundle(
+        &authority_kp.key_id,
+        &authority_kp.signing_key,
+        vec![
+            ManagedDeviceKey {
+                key_id: "fido-sub-k1".to_owned(),
+                device_id: "fido-sub-dev1".to_owned(),
+                public_key_hex: encode_hex(fido_ed_sk.verifying_key().as_bytes()),
+                not_before_unix: now,
+                not_after_unix: now + 3600,
+                grace_until_unix: None,
+                rotated_from_key_id: None,
+                purpose_scopes: full_scopes.clone(),
+            },
+            ManagedDeviceKey {
+                key_id: "piv-sub-k1".to_owned(),
+                device_id: "piv-sub-dev1".to_owned(),
+                public_key_hex: encode_hex(piv_ed_sk.verifying_key().as_bytes()),
+                not_before_unix: now,
+                not_after_unix: now + 3600,
+                grace_until_unix: None,
+                rotated_from_key_id: None,
+                purpose_scopes: full_scopes,
+            },
+        ],
+        now,
+    )
+    .unwrap();
+
+    let subj = sha256_bytes(b"scope-equality-subject");
+    let req_fido = SignRequest {
+        subject_kind: SubjectKind::IncidentSpec,
+        subject_sha256: subj,
+        target_layers: vec![DefenseLayer::L7],
+        host_binding: None,
+        monotonic_epoch: 1,
+        issued_at_unix: now,
+        expires_at_unix: now + 3600,
+        signer_key_id: "fido-sub-k1".to_owned(),
+        cosign_bundle_sha256: None,
+    };
+    let (env_fido, evid_fido) =
+        sign_envelope_with_fido2_assertion(&req_fido, &fido_ed_sk, &fido_subset_auth, true)
+            .unwrap();
+
+    let req_piv = SignRequest {
+        subject_kind: SubjectKind::IncidentSpec,
+        subject_sha256: subj,
+        target_layers: vec![DefenseLayer::L7],
+        host_binding: None,
+        monotonic_epoch: 1,
+        issued_at_unix: now,
+        expires_at_unix: now + 3600,
+        signer_key_id: "piv-sub-k1".to_owned(),
+        cosign_bundle_sha256: None,
+    };
+    let (env_piv, evid_piv) =
+        sign_envelope_with_piv_assertion(&req_piv, &piv_ed_sk, &piv_subset_card).unwrap();
+
+    let verifier = HeterogeneousTrustVerifier::new(vec![
+        HeterogeneousDevicePin::Fido2 {
+            device_id: "fido-sub-dev1".to_owned(),
+            pinned: fido_full_pin,
+            expected_rp_id: "veil.scope.local".to_owned(),
+            require_uv: true,
+            provisioned_evidence_tier: EvidenceTier::Tier3SoftwareReference,
+        },
+        HeterogeneousDevicePin::Piv {
+            device_id: "piv-sub-dev1".to_owned(),
+            pinned: piv_full_pin,
+            provisioned_evidence_tier: EvidenceTier::Tier3SoftwareReference,
+        },
+    ])
+    .unwrap();
+
+    let opts = VerifyOptions {
+        now_unix: now + 5,
+        min_monotonic_epoch: 1,
+        expected_subject_kind: None,
+        required_layer: None,
+        host_context: None,
+        expected_cosign_bundle_sha256: None,
+        trusted_keys: vec![],
+    };
+
+    let fido_scope_err = verifier
+        .verify_envelope(
+            &bundle_v2,
+            &authority_trusted,
+            1,
+            &env_fido,
+            &evid_fido,
+            &subj,
+            &opts,
+            None,
+            "breakglass",
+        )
+        .unwrap_err();
+    assert!(fido_scope_err
+        .to_string()
+        .contains("purpose_scopes [\"breakglass\"] do not match"));
+
+    let piv_scope_err = verifier
+        .verify_envelope(
+            &bundle_v2,
+            &authority_trusted,
+            1,
+            &env_piv,
+            &evid_piv,
+            &subj,
+            &opts,
+            None,
+            "breakglass",
+        )
+        .unwrap_err();
+    assert!(piv_scope_err
+        .to_string()
+        .contains("purpose_scopes [\"breakglass\"] do not match"));
 }

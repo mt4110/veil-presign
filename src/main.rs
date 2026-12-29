@@ -22,8 +22,8 @@ use veil_presign::{
     verify_tpm2_quote_attestation_struct, verify_tree_manifest, AppleSecureEnclaveVerifier,
     DefenseLayer, ExecGateRequest, ExternalSignOptions, ExternalSignerTransport,
     HardwareAttestationVerifier, HostBinding, HostContext, LinuxHwAttestationVerifier,
-    PreSignEnvelope, SignRequest, SubjectKind, VerifyOptions, DEFAULT_SIGNER_TIMEOUT_MS,
-    MAX_SIGNER_RESPONSE_BYTES,
+    PcrSelectionSha256, PreSignEnvelope, SignRequest, SubjectKind, VerifyOptions,
+    DEFAULT_SIGNER_TIMEOUT_MS, MAX_SIGNER_RESPONSE_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -275,7 +275,7 @@ enum TrustCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Verify a TCG TPM 2.0 TPMS_ATTEST Quote + SHA-256 PCR digest & P-256 low-S signature
+    /// Verify a TCG TPM 2.0 TPMS_ATTEST Quote + SHA-256 PCR selection, digest & P-256 low-S signature
     Tpm2QuoteVerify {
         #[arg(long)]
         attestation: PathBuf,
@@ -285,6 +285,9 @@ enum TrustCommands {
         expected_extra_data_hex: String,
         #[arg(long)]
         expected_pcr_digest_hex: String,
+        /// Expected SHA-256 PCR indices (e.g. `0,4,7`) or 3-byte mask hex (e.g. `0x910000`)
+        #[arg(long = "expected-pcrs")]
+        expected_pcrs: String,
         #[arg(long)]
         json: bool,
     },
@@ -1038,6 +1041,7 @@ fn run(cli: Cli) -> Result<i32, String> {
                 public_key,
                 expected_extra_data_hex,
                 expected_pcr_digest_hex,
+                expected_pcrs,
                 json,
             } => {
                 let attest_file =
@@ -1050,11 +1054,14 @@ fn run(cli: Cli) -> Result<i32, String> {
                 let expected_pcr =
                     decode_hex_fixed::<32>(&expected_pcr_digest_hex, "expected_pcr_digest_hex")
                         .map_err(|e| e.to_string())?;
+                let expected_pcr_selection =
+                    PcrSelectionSha256::parse_spec(&expected_pcrs).map_err(|e| e.to_string())?;
                 let rep = verify_tpm2_quote_attestation_struct(
                     &attest_file,
                     &pinned_key,
                     &expected_extra,
                     &expected_pcr,
+                    expected_pcr_selection,
                 )
                 .map_err(|e| e.to_string())?;
                 if json {

@@ -11,7 +11,6 @@ use crate::rotation::{
 };
 use crate::tpm2_protocol::{validate_uncompressed_p256_sec1, EvidenceTier};
 use crate::types::PresignError;
-use crate::AttestationTier;
 use p256::ecdsa::{
     signature::{Signer as P256Signer, Verifier as P256Verifier},
     DerSignature, Signature as P256Signature, SigningKey as P256SigningKey,
@@ -139,6 +138,7 @@ pub struct Fido2PublicKeyFileV1 {
     pub schema: String,
     pub key_id: String,
     pub device_id: String,
+    pub provisioned_evidence_tier: EvidenceTier,
     pub public_key_sec1_hex: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rp_id: Option<String>,
@@ -152,6 +152,7 @@ pub struct Fido2PublicKeyFileV1 {
 pub struct PinnedFido2Key {
     pub key_id: String,
     pub device_id: String,
+    pub provisioned_evidence_tier: EvidenceTier,
     pub public_key_sec1: [u8; 65],
     pub rp_id: Option<String>,
     pub min_counter: u32,
@@ -207,10 +208,21 @@ pub fn verify_fido2_assertion(
             assertion.schema
         )));
     }
+    if assertion.evidence_tier != pinned.provisioned_evidence_tier {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "FIDO2 assertion evidence_tier mismatch: claimed {}, pinned provisioned_evidence_tier {}",
+            assertion.evidence_tier, pinned.provisioned_evidence_tier
+        )));
+    }
     validate_key_id(&assertion.key_id)?;
     validate_key_id(&assertion.device_id)?;
     validate_rp_id(expected_rp_id)?;
     validate_rp_id(&assertion.rp_id)?;
+    validate_canonical_purpose_scopes(&pinned.purpose_scopes).map_err(|e| {
+        PresignError::AttestationPolicyViolation(format!(
+            "invalid purpose_scopes in pinned FIDO2 key: {e}"
+        ))
+    })?;
     validate_canonical_purpose_scopes(&assertion.purpose_scopes).map_err(|e| {
         PresignError::AttestationPolicyViolation(format!(
             "invalid purpose_scopes in FIDO2 assertion: {e}"
@@ -242,10 +254,18 @@ pub fn verify_fido2_assertion(
             )));
         }
     }
+    if pinned.purpose_scopes.is_empty() && !assertion.purpose_scopes.is_empty() {
+        return Err(PresignError::AttestationPolicyViolation(
+            "FIDO2 assertion claims purpose_scopes against an unscoped pinned key".to_owned(),
+        ));
+    }
+    if !pinned.purpose_scopes.is_empty() && assertion.purpose_scopes.is_empty() {
+        return Err(PresignError::AttestationPolicyViolation(
+            "FIDO2 assertion omits required purpose_scopes for scoped pinned key".to_owned(),
+        ));
+    }
     for scope in &assertion.purpose_scopes {
-        if !pinned.purpose_scopes.is_empty()
-            && !pinned.purpose_scopes.iter().any(|allowed| allowed == scope)
-        {
+        if !pinned.purpose_scopes.iter().any(|allowed| allowed == scope) {
             return Err(PresignError::AttestationPolicyViolation(format!(
                 "FIDO2 assertion claims unauthorized purpose_scope '{scope}'"
             )));
@@ -277,8 +297,25 @@ pub fn verify_fido2_assertion(
     }
 
     let flags = auth_data[32];
-    let has_at_or_ed = (flags & (FIDO2_FLAG_AT | FIDO2_FLAG_ED)) != 0;
-    if !has_at_or_ed && auth_data.len() != FIDO2_MIN_AUTH_DATA_BYTES {
+    if (flags & FIDO2_FLAG_AT) != 0 {
+        return Err(PresignError::AttestationPolicyViolation(
+            "FIDO2 assertion authenticatorData must not carry registration AT (0x40) flag"
+                .to_owned(),
+        ));
+    }
+    if (flags & FIDO2_FLAG_ED) != 0 {
+        if auth_data.len() <= FIDO2_MIN_AUTH_DATA_BYTES {
+            return Err(PresignError::AttestationPolicyViolation(
+                "malformed FIDO2 authenticatorData: ED (0x80) flag set without extension bytes"
+                    .to_owned(),
+            ));
+        }
+        return Err(PresignError::AttestationPolicyViolation(
+            "FIDO2 assertion ED (0x80) unparsed CBOR extensions are rejected fail-closed"
+                .to_owned(),
+        ));
+    }
+    if auth_data.len() != FIDO2_MIN_AUTH_DATA_BYTES {
         return Err(PresignError::AttestationPolicyViolation(format!(
             "FIDO2 authenticatorData has {} extra trailing bytes without AT/ED flags",
             auth_data.len() - FIDO2_MIN_AUTH_DATA_BYTES
@@ -436,8 +473,8 @@ pub fn save_fido2_public_key_file(
     write_atomic_regular_file(path, &bytes, 0o644)
 }
 
-/// Load a pinned FIDO2 P-256 public key from either `veil-fido2-pubkey-v1` or
-/// `veil-linux-hw-pubkey-v1` (`tier == hw_fido2`).
+/// Load a pinned FIDO2 P-256 public key from `veil-fido2-pubkey-v1` (requiring an explicit
+/// `provisioned_evidence_tier`).
 pub fn load_fido2_public_key_file(path: &Path) -> Result<PinnedFido2Key, PresignError> {
     let raw = read_bounded_regular_string(path, MAX_FIDO2_PIV_FILE_BYTES)?;
     let v: serde_json::Value = serde_json::from_str(&raw)?;
@@ -459,27 +496,17 @@ pub fn load_fido2_public_key_file(path: &Path) -> Result<PinnedFido2Key, Presign
         Ok(PinnedFido2Key {
             key_id: parsed.key_id,
             device_id: parsed.device_id,
+            provisioned_evidence_tier: parsed.provisioned_evidence_tier,
             public_key_sec1: sec1,
             rp_id: parsed.rp_id,
             min_counter: parsed.min_counter,
             purpose_scopes: parsed.purpose_scopes,
         })
     } else if schema == LINUX_HW_PUBLIC_KEY_SCHEMA_V1 {
-        let pinned = crate::linux_hw_rot::load_linux_hw_public_key_file(path)?;
-        if pinned.tier != AttestationTier::HwFido2 {
-            return Err(PresignError::AttestationPolicyViolation(format!(
-                "expected hw_fido2 public key file, got {}",
-                pinned.tier
-            )));
-        }
-        Ok(PinnedFido2Key {
-            key_id: pinned.key_id,
-            device_id: pinned.device_id,
-            public_key_sec1: pinned.hw_public_key_sec1,
-            rp_id: None,
-            min_counter: pinned.min_counter,
-            purpose_scopes: pinned.purpose_scopes,
-        })
+        Err(PresignError::AttestationPolicyViolation(
+            "legacy veil-linux-hw-pubkey-v1 lacks provisioned_evidence_tier; use veil-fido2-pubkey-v1"
+                .to_owned(),
+        ))
     } else {
         Err(PresignError::InvalidField(format!(
             "unsupported FIDO2 public key schema: {schema}"
@@ -578,10 +605,15 @@ impl SoftwareFido2Authenticator {
             .expect("uncompressed P-256 SEC1 point is 65 bytes")
     }
 
+    pub const fn evidence_tier(&self) -> EvidenceTier {
+        EvidenceTier::Tier3SoftwareReference
+    }
+
     pub fn pinned_key(&self, min_counter: u32) -> PinnedFido2Key {
         PinnedFido2Key {
             key_id: self.key_id.clone(),
             device_id: self.device_id.clone(),
+            provisioned_evidence_tier: EvidenceTier::Tier3SoftwareReference,
             public_key_sec1: self.public_key_sec1(),
             rp_id: Some(self.rp_id.clone()),
             min_counter,
@@ -594,11 +626,37 @@ impl SoftwareFido2Authenticator {
             schema: FIDO2_PUBLIC_KEY_SCHEMA_V1.to_owned(),
             key_id: self.key_id.clone(),
             device_id: self.device_id.clone(),
+            provisioned_evidence_tier: EvidenceTier::Tier3SoftwareReference,
             public_key_sec1_hex: encode_hex(&self.public_key_sec1()),
             rp_id: Some(self.rp_id.clone()),
             min_counter,
             purpose_scopes: self.purpose_scopes.clone(),
         }
+    }
+
+    pub fn sign_raw_authenticator_data(
+        &self,
+        auth_data: &[u8],
+        client_data_hash: &[u8; 32],
+    ) -> Result<Fido2AssertionV1, PresignError> {
+        let mut signed = Vec::with_capacity(auth_data.len() + 32);
+        signed.extend_from_slice(auth_data);
+        signed.extend_from_slice(client_data_hash);
+
+        let raw_sig: P256Signature = self.signing_key.sign(&signed);
+        let der_sig = raw_sig.normalize_s().to_der();
+
+        Ok(Fido2AssertionV1 {
+            schema: FIDO2_ASSERTION_SCHEMA_V1.to_owned(),
+            evidence_tier: EvidenceTier::Tier3SoftwareReference,
+            key_id: self.key_id.clone(),
+            device_id: self.device_id.clone(),
+            rp_id: self.rp_id.clone(),
+            authenticator_data_hex: encode_hex(auth_data),
+            client_data_hash_hex: encode_hex(client_data_hash),
+            signature_der_hex: encode_hex(der_sig.as_bytes()),
+            purpose_scopes: self.purpose_scopes.clone(),
+        })
     }
 
     pub fn sign_assertion(
@@ -712,6 +770,7 @@ pub struct PivAssertionV1 {
 pub struct PinnedPivKey {
     pub key_id: String,
     pub device_id: String,
+    pub provisioned_evidence_tier: EvidenceTier,
     pub slot: PivSlot,
     pub public_key_sec1: [u8; 65],
     pub min_counter: u32,
@@ -729,6 +788,7 @@ pub struct PivVerificationReport {
 }
 
 pub fn piv_assertion_signing_bytes(
+    evidence_tier: EvidenceTier,
     slot: PivSlot,
     key_id: &str,
     device_id: &str,
@@ -740,8 +800,9 @@ pub fn piv_assertion_signing_bytes(
     validate_key_id(device_id)?;
     validate_canonical_purpose_scopes(purpose_scopes)?;
 
-    let mut out = Vec::with_capacity(128);
+    let mut out = Vec::with_capacity(160);
     out.extend_from_slice(PIV_BINDING_DOMAIN_V1);
+    push_len_prefixed(&mut out, evidence_tier.as_str().as_bytes())?;
     out.push(slot.as_byte());
     push_len_prefixed(&mut out, key_id.as_bytes())?;
     push_len_prefixed(&mut out, device_id.as_bytes())?;
@@ -767,6 +828,12 @@ pub fn verify_piv_assertion(
             assertion.schema
         )));
     }
+    if assertion.evidence_tier != pinned.provisioned_evidence_tier {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "PIV assertion evidence_tier mismatch: claimed {}, pinned provisioned_evidence_tier {}",
+            assertion.evidence_tier, pinned.provisioned_evidence_tier
+        )));
+    }
     let slot = PivSlot::from_byte(assertion.slot_id)
         .map_err(|msg| PresignError::AttestationPolicyViolation(msg.to_owned()))?;
     if slot != pinned.slot {
@@ -777,6 +844,11 @@ pub fn verify_piv_assertion(
     }
     validate_key_id(&assertion.key_id)?;
     validate_key_id(&assertion.device_id)?;
+    validate_canonical_purpose_scopes(&pinned.purpose_scopes).map_err(|e| {
+        PresignError::AttestationPolicyViolation(format!(
+            "invalid purpose_scopes in pinned PIV key: {e}"
+        ))
+    })?;
     validate_canonical_purpose_scopes(&assertion.purpose_scopes).map_err(|e| {
         PresignError::AttestationPolicyViolation(format!(
             "invalid purpose_scopes in PIV assertion: {e}"
@@ -794,10 +866,18 @@ pub fn verify_piv_assertion(
             pinned.device_id, assertion.device_id
         )));
     }
+    if pinned.purpose_scopes.is_empty() && !assertion.purpose_scopes.is_empty() {
+        return Err(PresignError::AttestationPolicyViolation(
+            "PIV assertion claims purpose_scopes against an unscoped pinned key".to_owned(),
+        ));
+    }
+    if !pinned.purpose_scopes.is_empty() && assertion.purpose_scopes.is_empty() {
+        return Err(PresignError::AttestationPolicyViolation(
+            "PIV assertion omits required purpose_scopes for scoped pinned key".to_owned(),
+        ));
+    }
     for scope in &assertion.purpose_scopes {
-        if !pinned.purpose_scopes.is_empty()
-            && !pinned.purpose_scopes.iter().any(|allowed| allowed == scope)
-        {
+        if !pinned.purpose_scopes.iter().any(|allowed| allowed == scope) {
             return Err(PresignError::AttestationPolicyViolation(format!(
                 "PIV assertion claims unauthorized purpose_scope '{scope}'"
             )));
@@ -858,6 +938,7 @@ pub fn verify_piv_assertion(
     }
 
     let signing_bytes = piv_assertion_signing_bytes(
+        assertion.evidence_tier,
         slot,
         &assertion.key_id,
         &assertion.device_id,
@@ -940,10 +1021,15 @@ impl SoftwarePivReferenceCard {
             .expect("uncompressed P-256 SEC1 point is 65 bytes")
     }
 
+    pub const fn evidence_tier(&self) -> EvidenceTier {
+        EvidenceTier::Tier3SoftwareReference
+    }
+
     pub fn pinned_key(&self, min_counter: u32) -> PinnedPivKey {
         PinnedPivKey {
             key_id: self.key_id.clone(),
             device_id: self.device_id.clone(),
+            provisioned_evidence_tier: EvidenceTier::Tier3SoftwareReference,
             slot: self.slot,
             public_key_sec1: self.public_key_sec1(),
             min_counter,
@@ -957,6 +1043,7 @@ impl SoftwarePivReferenceCard {
     ) -> Result<PivAssertionV1, PresignError> {
         let next_cnt = next_atomic_counter(&self.counter, "PIV")?;
         let signing_bytes = piv_assertion_signing_bytes(
+            EvidenceTier::Tier3SoftwareReference,
             self.slot,
             &self.key_id,
             &self.device_id,
@@ -978,5 +1065,131 @@ impl SoftwarePivReferenceCard {
             signature_der_hex: encode_hex(der_sig.as_bytes()),
             purpose_scopes: self.purpose_scopes.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fido2_rejects_at_flag_malformed_ed_flag_unparsed_ed_and_unscoped_pin_scope_claims() {
+        let fido = SoftwareFido2Authenticator::from_deterministic_seed(
+            "fido2-unit-k1",
+            "fido2-unit-dev1",
+            "veil.unit.local",
+            [0x31; 32],
+            vec!["breakglass".to_owned()],
+        )
+        .unwrap();
+        let client_hash = sha256_bytes(b"unit-client-data");
+        let pinned = fido.pinned_key(1);
+
+        // 1. AT flag (0x40) in 37-byte authenticatorData -> rejected unconditionally
+        let a_at37 = fido
+            .sign_assertion_with_flags(&client_hash, FIDO2_FLAG_UP | FIDO2_FLAG_AT)
+            .unwrap();
+        let err_at37 =
+            verify_fido2_assertion(&a_at37, &pinned, "veil.unit.local", &client_hash, false)
+                .unwrap_err();
+        assert!(err_at37.to_string().contains("AT (0x40)"));
+
+        // 2. AT flag (0x40) with trailing attestedCredentialData bytes (> 37 B) -> still rejected unconditionally
+        let base_at = build_fido2_authenticator_data(
+            "veil.unit.local",
+            FIDO2_FLAG_UP | FIDO2_FLAG_UV | FIDO2_FLAG_AT,
+            2,
+        )
+        .unwrap();
+        let mut extended_at = base_at.to_vec();
+        extended_at.extend_from_slice(&[0xaa; 64]);
+        let a_at_ext = fido
+            .sign_raw_authenticator_data(&extended_at, &client_hash)
+            .unwrap();
+        let err_at_ext =
+            verify_fido2_assertion(&a_at_ext, &pinned, "veil.unit.local", &client_hash, true)
+                .unwrap_err();
+        assert!(err_at_ext.to_string().contains("AT (0x40)"));
+
+        // 3. Malformed 37-byte ED flag (0x80) with 0 extension bytes -> rejected fail-closed
+        let a_ed37 = fido
+            .sign_assertion_with_flags(&client_hash, FIDO2_FLAG_UP | FIDO2_FLAG_ED)
+            .unwrap();
+        let err_ed37 =
+            verify_fido2_assertion(&a_ed37, &pinned, "veil.unit.local", &client_hash, false)
+                .unwrap_err();
+        assert!(err_ed37.to_string().contains("ED (0x80)"));
+
+        // 4. Unparsed > 37-byte ED flag (0x80) -> rejected fail-closed
+        let base_ed =
+            build_fido2_authenticator_data("veil.unit.local", FIDO2_FLAG_UP | FIDO2_FLAG_ED, 3)
+                .unwrap();
+        let mut extended_ed = base_ed.to_vec();
+        extended_ed.extend_from_slice(&[0xa1, 0x64, b't', b'e', b's', b't', 0xf5]);
+        let a_ed_ext = fido
+            .sign_raw_authenticator_data(&extended_ed, &client_hash)
+            .unwrap();
+        let err_ed_ext =
+            verify_fido2_assertion(&a_ed_ext, &pinned, "veil.unit.local", &client_hash, false)
+                .unwrap_err();
+        assert!(err_ed_ext.to_string().contains("ED (0x80)"));
+
+        // 5. Unscoped pin (`purpose_scopes: []`) MUST reject assertion claiming non-empty `purpose_scopes`
+        let valid_scoped = fido.sign_assertion(&client_hash, true).unwrap();
+        let mut unscoped_fido_pin = pinned.clone();
+        unscoped_fido_pin.purpose_scopes.clear();
+        let err_unscoped_fido = verify_fido2_assertion(
+            &valid_scoped,
+            &unscoped_fido_pin,
+            "veil.unit.local",
+            &client_hash,
+            true,
+        )
+        .unwrap_err();
+        assert!(err_unscoped_fido.to_string().contains("unscoped"));
+
+        // 6. PIV unscoped pin (`purpose_scopes: []`) MUST reject assertion claiming non-empty `purpose_scopes`
+        let piv = SoftwarePivReferenceCard::from_deterministic_seed(
+            "piv-unit-k1",
+            "piv-unit-dev1",
+            PivSlot::Authentication,
+            [0x42; 32],
+            vec!["breakglass".to_owned()],
+        )
+        .unwrap();
+        let piv_digest = sha256_bytes(b"unit-piv-digest");
+        let piv_scoped_assertion = piv.sign_assertion(&piv_digest).unwrap();
+        let mut unscoped_piv_pin = piv.pinned_key(1);
+        unscoped_piv_pin.purpose_scopes.clear();
+        let err_unscoped_piv =
+            verify_piv_assertion(&piv_scoped_assertion, &unscoped_piv_pin, &piv_digest)
+                .unwrap_err();
+        assert!(err_unscoped_piv.to_string().contains("unscoped"));
+
+        // 7. Rewriting `evidence_tier` to `tier1_physical_hardware` on PIV JSON fails closed BOTH on
+        //    pin tier check AND (even if pin is forced to Tier1) on P-256 ECDSA signature verification!
+        let piv_json = serde_json::to_string(&piv_scoped_assertion).unwrap();
+        let forged_piv_json = piv_json.replace(
+            "\"tier3_software_reference\"",
+            "\"tier1_physical_hardware\"",
+        );
+        assert_ne!(piv_json, forged_piv_json);
+        let forged_piv: PivAssertionV1 = serde_json::from_str(&forged_piv_json).unwrap();
+        assert_eq!(
+            forged_piv.evidence_tier,
+            EvidenceTier::Tier1PhysicalHardware
+        );
+
+        let pin_tier_err =
+            verify_piv_assertion(&forged_piv, &piv.pinned_key(1), &piv_digest).unwrap_err();
+        assert!(pin_tier_err.to_string().contains("evidence_tier mismatch"));
+
+        let mut tier1_forced_piv_pin = piv.pinned_key(1);
+        tier1_forced_piv_pin.provisioned_evidence_tier = EvidenceTier::Tier1PhysicalHardware;
+        let sig_err =
+            verify_piv_assertion(&forged_piv, &tier1_forced_piv_pin, &piv_digest).unwrap_err();
+        assert!(sig_err
+            .to_string()
+            .contains("signature verification failed"));
     }
 }

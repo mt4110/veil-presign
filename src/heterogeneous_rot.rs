@@ -93,8 +93,10 @@ fn decode_hex_der_sig(input: &str) -> Result<Vec<u8>, PresignError> {
 }
 
 /// Compute the 32-byte `extraData` digest passed into `TPM2_CC_Quote` to cryptographically
-/// bind a `PreSignEnvelope` signature, Ed25519 key, TPM2 AK, device_id, and purpose scopes.
+/// bind `evidence_tier`, a `PreSignEnvelope` signature, Ed25519 key, TPM2 AK, device_id, and purpose scopes.
+#[allow(clippy::too_many_arguments)]
 pub fn tpm2_quote_envelope_extra_data(
+    evidence_tier: EvidenceTier,
     key_id: &str,
     device_id: &str,
     ed25519_public_key: &[u8; 32],
@@ -107,8 +109,9 @@ pub fn tpm2_quote_envelope_extra_data(
     validate_key_id(device_id)?;
     validate_canonical_purpose_scopes(purpose_scopes)?;
 
-    let mut buf = Vec::with_capacity(280);
+    let mut buf = Vec::with_capacity(312);
     buf.extend_from_slice(TPM2_QUOTE_ENVELOPE_BINDING_DOMAIN_V1);
+    push_len_prefixed(&mut buf, evidence_tier.as_str().as_bytes())?;
     push_len_prefixed(&mut buf, key_id.as_bytes())?;
     push_len_prefixed(&mut buf, device_id.as_bytes())?;
     buf.extend_from_slice(ed25519_public_key);
@@ -125,9 +128,10 @@ pub fn tpm2_quote_envelope_extra_data(
 }
 
 /// Compute the 32-byte `clientDataHash` signed by a FIDO2/CTAP2 authenticator to bind
-/// a `PreSignEnvelope` signature, Ed25519 key, RP ID, device_id, and purpose scopes.
+/// `evidence_tier`, a `PreSignEnvelope` signature, Ed25519 key, RP ID, device_id, and purpose scopes.
 #[allow(clippy::too_many_arguments)]
 pub fn fido2_envelope_client_data_hash(
+    evidence_tier: EvidenceTier,
     key_id: &str,
     device_id: &str,
     rp_id: &str,
@@ -142,8 +146,9 @@ pub fn fido2_envelope_client_data_hash(
     validate_rp_id(rp_id)?;
     validate_canonical_purpose_scopes(purpose_scopes)?;
 
-    let mut buf = Vec::with_capacity(300);
+    let mut buf = Vec::with_capacity(332);
     buf.extend_from_slice(FIDO2_ENVELOPE_BINDING_DOMAIN_V1);
+    push_len_prefixed(&mut buf, evidence_tier.as_str().as_bytes())?;
     push_len_prefixed(&mut buf, key_id.as_bytes())?;
     push_len_prefixed(&mut buf, device_id.as_bytes())?;
     push_len_prefixed(&mut buf, rp_id.as_bytes())?;
@@ -160,10 +165,11 @@ pub fn fido2_envelope_client_data_hash(
     Ok(sha256_bytes(&buf))
 }
 
-/// Compute the 32-byte `binding_digest` signed by a NIST PIV slot to bind a
-/// `PreSignEnvelope` signature, Ed25519 key, PIV slot, device_id, and purpose scopes.
+/// Compute the 32-byte `binding_digest` signed by a NIST PIV slot to bind `evidence_tier`,
+/// a `PreSignEnvelope` signature, Ed25519 key, PIV slot, device_id, and purpose scopes.
 #[allow(clippy::too_many_arguments)]
 pub fn piv_envelope_binding_digest(
+    evidence_tier: EvidenceTier,
     slot: PivSlot,
     key_id: &str,
     device_id: &str,
@@ -177,8 +183,9 @@ pub fn piv_envelope_binding_digest(
     validate_key_id(device_id)?;
     validate_canonical_purpose_scopes(purpose_scopes)?;
 
-    let mut buf = Vec::with_capacity(280);
+    let mut buf = Vec::with_capacity(312);
     buf.extend_from_slice(PIV_ENVELOPE_BINDING_DOMAIN_V1);
+    push_len_prefixed(&mut buf, evidence_tier.as_str().as_bytes())?;
     buf.push(slot.as_byte());
     push_len_prefixed(&mut buf, key_id.as_bytes())?;
     push_len_prefixed(&mut buf, device_id.as_bytes())?;
@@ -202,28 +209,28 @@ pub enum HeterogeneousDevicePin {
         device_id: String,
         pinned: PinnedSeKey,
         purpose_scopes: Vec<String>,
-        allowed_evidence_tiers: Vec<EvidenceTier>,
+        provisioned_evidence_tier: EvidenceTier,
     },
     Tpm2Quote {
         device_id: String,
         key_id: String,
         ak_public_key_sec1: [u8; 65],
         expected_pcr_digest_sha256: [u8; 32],
-        required_pcr_selection: Option<PcrSelectionSha256>,
+        expected_pcr_selection: PcrSelectionSha256,
         purpose_scopes: Vec<String>,
-        allowed_evidence_tiers: Vec<EvidenceTier>,
+        provisioned_evidence_tier: EvidenceTier,
     },
     Fido2 {
         device_id: String,
         pinned: PinnedFido2Key,
         expected_rp_id: String,
         require_uv: bool,
-        allowed_evidence_tiers: Vec<EvidenceTier>,
+        provisioned_evidence_tier: EvidenceTier,
     },
     Piv {
         device_id: String,
         pinned: PinnedPivKey,
-        allowed_evidence_tiers: Vec<EvidenceTier>,
+        provisioned_evidence_tier: EvidenceTier,
     },
 }
 
@@ -255,24 +262,24 @@ impl HeterogeneousDevicePin {
         }
     }
 
-    pub fn allowed_evidence_tiers(&self) -> &[EvidenceTier] {
+    pub const fn provisioned_evidence_tier(&self) -> EvidenceTier {
         match self {
             Self::AppleSecureEnclave {
-                allowed_evidence_tiers,
+                provisioned_evidence_tier,
                 ..
             }
             | Self::Tpm2Quote {
-                allowed_evidence_tiers,
+                provisioned_evidence_tier,
                 ..
             }
             | Self::Fido2 {
-                allowed_evidence_tiers,
+                provisioned_evidence_tier,
                 ..
             }
             | Self::Piv {
-                allowed_evidence_tiers,
+                provisioned_evidence_tier,
                 ..
-            } => allowed_evidence_tiers,
+            } => *provisioned_evidence_tier,
         }
     }
 }
@@ -332,12 +339,6 @@ impl HeterogeneousTrustVerifier {
                 )));
             }
             validate_canonical_purpose_scopes(pin.purpose_scopes())?;
-            if pin.allowed_evidence_tiers().is_empty() {
-                return Err(PresignError::AttestationPolicyViolation(format!(
-                    "heterogeneous device pin key_id={} must allow at least one EvidenceTier",
-                    pin.key_id()
-                )));
-            }
             if !seen_keys.insert(pin.key_id().to_owned()) {
                 return Err(PresignError::AttestationPolicyViolation(format!(
                     "duplicate heterogeneous device pin for key_id={}",
@@ -349,13 +350,17 @@ impl HeterogeneousTrustVerifier {
                     validate_uncompressed_p256_sec1(&pinned.se_public_key_x963)?;
                 }
                 HeterogeneousDevicePin::Tpm2Quote {
-                    ak_public_key_sec1, ..
+                    ak_public_key_sec1,
+                    expected_pcr_selection,
+                    ..
                 } => {
+                    let _ = PcrSelectionSha256::from_mask(expected_pcr_selection.mask())?;
                     validate_uncompressed_p256_sec1(ak_public_key_sec1)?;
                 }
                 HeterogeneousDevicePin::Fido2 {
                     pinned,
                     expected_rp_id,
+                    provisioned_evidence_tier,
                     ..
                 } => {
                     if pinned.device_id != pin.device_id() {
@@ -363,13 +368,27 @@ impl HeterogeneousTrustVerifier {
                             "FIDO2 pin device_id mismatch".to_owned(),
                         ));
                     }
+                    if pinned.provisioned_evidence_tier != *provisioned_evidence_tier {
+                        return Err(PresignError::AttestationPolicyViolation(
+                            "FIDO2 pin provisioned_evidence_tier mismatch".to_owned(),
+                        ));
+                    }
                     validate_rp_id(expected_rp_id)?;
                     validate_uncompressed_p256_sec1(&pinned.public_key_sec1)?;
                 }
-                HeterogeneousDevicePin::Piv { pinned, .. } => {
+                HeterogeneousDevicePin::Piv {
+                    pinned,
+                    provisioned_evidence_tier,
+                    ..
+                } => {
                     if pinned.device_id != pin.device_id() {
                         return Err(PresignError::AttestationPolicyViolation(
                             "PIV pin device_id mismatch".to_owned(),
+                        ));
+                    }
+                    if pinned.provisioned_evidence_tier != *provisioned_evidence_tier {
+                        return Err(PresignError::AttestationPolicyViolation(
+                            "PIV pin provisioned_evidence_tier mismatch".to_owned(),
                         ));
                     }
                     validate_uncompressed_p256_sec1(&pinned.public_key_sec1)?;
@@ -379,15 +398,15 @@ impl HeterogeneousTrustVerifier {
         Ok(Self { device_pins })
     }
 
-    fn require_allowed_evidence_tier(
+    fn require_provisioned_evidence_tier(
         pin: &HeterogeneousDevicePin,
         actual: EvidenceTier,
     ) -> Result<(), PresignError> {
-        if !pin.allowed_evidence_tiers().contains(&actual) {
+        let expected = pin.provisioned_evidence_tier();
+        if actual != expected {
             return Err(PresignError::AttestationPolicyViolation(format!(
-                "evidence_tier {actual} is not permitted for key_id={} (allowed: {:?})",
-                pin.key_id(),
-                pin.allowed_evidence_tiers()
+                "evidence_tier {actual} does not match pinned provisioned_evidence_tier {expected} for key_id={}",
+                pin.key_id()
             )));
         }
         Ok(())
@@ -486,7 +505,7 @@ impl HeterogeneousTrustVerifier {
                     blob,
                 },
             ) => {
-                Self::require_allowed_evidence_tier(pin, *evidence_tier)?;
+                Self::require_provisioned_evidence_tier(pin, *evidence_tier)?;
                 // Enforce canonical low-S on Apple SE DER signature as well.
                 let sig_der = decode_hex_der_sig(&blob.se_signature_der_hex).map_err(|e| {
                     PresignError::AttestationPolicyViolation(format!(
@@ -531,13 +550,15 @@ impl HeterogeneousTrustVerifier {
                     key_id,
                     ak_public_key_sec1,
                     expected_pcr_digest_sha256,
-                    required_pcr_selection,
+                    expected_pcr_selection,
+                    provisioned_evidence_tier,
                     ..
                 },
                 HeterogeneousRoTEvidence::Tpm2Quote { attestation },
             ) => {
-                Self::require_allowed_evidence_tier(pin, attestation.evidence_tier)?;
+                Self::require_provisioned_evidence_tier(pin, attestation.evidence_tier)?;
                 let expected_extra = tpm2_quote_envelope_extra_data(
+                    attestation.evidence_tier,
                     key_id,
                     device_id,
                     &ed_pub,
@@ -551,22 +572,15 @@ impl HeterogeneousTrustVerifier {
                     device_id: device_id.clone(),
                     ak_public_key_sec1: *ak_public_key_sec1,
                     expected_pcr_digest_sha256: Some(*expected_pcr_digest_sha256),
+                    provisioned_evidence_tier: *provisioned_evidence_tier,
                 };
                 let quote_rep = verify_tpm2_quote_attestation_struct(
                     attestation,
                     &pinned_ak,
                     &expected_extra,
                     expected_pcr_digest_sha256,
+                    *expected_pcr_selection,
                 )?;
-                if let Some(req_sel) = required_pcr_selection {
-                    if quote_rep.pcr_indices != req_sel.selected_indices() {
-                        return Err(PresignError::AttestationPolicyViolation(format!(
-                            "TPM2 Quote selected PCRs {:?} do not match required {:?}",
-                            quote_rep.pcr_indices,
-                            req_sel.selected_indices()
-                        )));
-                    }
-                }
                 (AttestationTier::HwTpm2, quote_rep.evidence_tier)
             }
             (
@@ -579,8 +593,15 @@ impl HeterogeneousTrustVerifier {
                 },
                 HeterogeneousRoTEvidence::Fido2Assertion { assertion },
             ) => {
-                Self::require_allowed_evidence_tier(pin, assertion.evidence_tier)?;
+                Self::require_provisioned_evidence_tier(pin, assertion.evidence_tier)?;
+                if assertion.purpose_scopes != managed.purpose_scopes {
+                    return Err(PresignError::AttestationPolicyViolation(format!(
+                        "FIDO2 assertion purpose_scopes {:?} do not match KeyTrustBundleV2 managed purpose_scopes {:?} for key_id={}",
+                        assertion.purpose_scopes, managed.purpose_scopes, managed.key_id
+                    )));
+                }
                 let expected_client_hash = fido2_envelope_client_data_hash(
+                    assertion.evidence_tier,
                     &pinned.key_id,
                     device_id,
                     expected_rp_id,
@@ -605,8 +626,15 @@ impl HeterogeneousTrustVerifier {
                 },
                 HeterogeneousRoTEvidence::PivAssertion { assertion },
             ) => {
-                Self::require_allowed_evidence_tier(pin, assertion.evidence_tier)?;
+                Self::require_provisioned_evidence_tier(pin, assertion.evidence_tier)?;
+                if assertion.purpose_scopes != managed.purpose_scopes {
+                    return Err(PresignError::AttestationPolicyViolation(format!(
+                        "PIV assertion purpose_scopes {:?} do not match KeyTrustBundleV2 managed purpose_scopes {:?} for key_id={}",
+                        assertion.purpose_scopes, managed.purpose_scopes, managed.key_id
+                    )));
+                }
                 let expected_binding = piv_envelope_binding_digest(
+                    assertion.evidence_tier,
                     pinned.slot,
                     &pinned.key_id,
                     device_id,
@@ -661,7 +689,9 @@ pub fn sign_envelope_with_tpm2_quote(
     let canonical_msg = canonical_signing_bytes(&envelope.payload())?;
     let canonical_msg_sha256 = sha256_bytes(&canonical_msg);
 
+    let transport_tier = transport.evidence_tier();
     let extra_data = tpm2_quote_envelope_extra_data(
+        transport_tier,
         &request.signer_key_id,
         device_id,
         &ed_pub,
@@ -672,6 +702,11 @@ pub fn sign_envelope_with_tpm2_quote(
     )?;
 
     let (tier, quote_resp) = tpm2_quote(transport, sign_handle, &extra_data, pcr_selection)?;
+    if tier != transport_tier {
+        return Err(PresignError::AttestationPolicyViolation(
+            "TPM2 transport evidence_tier changed during quote".to_owned(),
+        ));
+    }
     let attestation = quote_resp.to_attestation_file(
         tier,
         Some(request.signer_key_id.clone()),
@@ -697,6 +732,7 @@ pub fn sign_envelope_with_fido2_assertion(
     let canonical_msg_sha256 = sha256_bytes(&canonical_msg);
 
     let client_hash = fido2_envelope_client_data_hash(
+        fido2_auth.evidence_tier(),
         &request.signer_key_id,
         fido2_auth.device_id(),
         fido2_auth.rp_id(),
@@ -726,6 +762,7 @@ pub fn sign_envelope_with_piv_assertion(
     let canonical_msg_sha256 = sha256_bytes(&canonical_msg);
 
     let binding_digest = piv_envelope_binding_digest(
+        piv_card.evidence_tier(),
         piv_card.slot(),
         &request.signer_key_id,
         piv_card.device_id(),
