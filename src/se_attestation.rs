@@ -8,10 +8,12 @@
 
 use crate::canonical::{decode_hex_fixed, encode_hex, validate_key_id};
 use crate::external_signer::{AttestationTier, HardwareAttestationVerifier};
+use crate::rotation::read_bounded_regular_string;
 use crate::types::PresignError;
-use p256::ecdsa::{signature::Verifier, DerSignature, VerifyingKey as P256VerifyingKey};
+use p256::ecdsa::{
+    signature::Verifier, DerSignature, Signature as P256Signature, VerifyingKey as P256VerifyingKey,
+};
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::Path;
 
 pub const SE_ATTESTATION_SCHEMA_V1: &str = "veil-se-attest-v1";
@@ -143,25 +145,8 @@ fn decode_hex_bounded(
 }
 
 pub fn load_se_public_key_file(path: &Path) -> Result<PinnedSeKey, PresignError> {
-    let meta = fs::symlink_metadata(path).map_err(|e| {
-        PresignError::UnsafeTarget(format!(
-            "cannot inspect SE public key {}: {e}",
-            path.display()
-        ))
-    })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(PresignError::UnsafeTarget(format!(
-            "SE public key must be a regular non-symlink file: {}",
-            path.display()
-        )));
-    }
-    if meta.len() > MAX_SE_PUBKEY_FILE_BYTES as u64 {
-        return Err(PresignError::InvalidField(
-            "SE public key file exceeds maximum size".to_string(),
-        ));
-    }
-    let raw = fs::read(path)?;
-    let parsed: SePublicKeyFile = serde_json::from_slice(&raw)?;
+    let raw = read_bounded_regular_string(path, MAX_SE_PUBKEY_FILE_BYTES as u64)?;
+    let parsed: SePublicKeyFile = serde_json::from_str(&raw)?;
     if parsed.schema != SE_PUBLIC_KEY_SCHEMA_V1 {
         return Err(PresignError::InvalidField(format!(
             "unsupported SE public key schema: expected {SE_PUBLIC_KEY_SCHEMA_V1}, got {}",
@@ -299,6 +284,20 @@ impl HardwareAttestationVerifier for AppleSecureEnclaveVerifier {
                 "invalid DER ECDSA signature in SE attestation: {e}"
             ))
         })?;
+        let fixed_sig = P256Signature::try_from(signature).map_err(|e| {
+            PresignError::AttestationPolicyViolation(format!(
+                "invalid P-256 ECDSA signature scalars in SE attestation: {e}"
+            ))
+        })?;
+        let normalized = fixed_sig.normalize_s();
+        if !ct_eq_slice(
+            fixed_sig.to_bytes().as_slice(),
+            normalized.to_bytes().as_slice(),
+        ) {
+            return Err(PresignError::AttestationPolicyViolation(
+                "non-canonical high-S P-256 ECDSA signature rejected in SE attestation".to_string(),
+            ));
+        }
 
         let binding_msg = se_attestation_binding_message(
             key_id,
@@ -309,7 +308,7 @@ impl HardwareAttestationVerifier for AppleSecureEnclaveVerifier {
             ed25519_signature,
         );
         verifying_key
-            .verify(&binding_msg, &signature)
+            .verify(&binding_msg, &fixed_sig)
             .map_err(|_| {
                 PresignError::AttestationPolicyViolation(
                     "Apple Secure Enclave P-256 ECDSA attestation signature verification failed"
@@ -345,7 +344,8 @@ mod tests {
             payload_sha256,
             ed25519_sig,
         );
-        let sig: DerSignature = signing_key.sign(&msg);
+        let raw_sig: P256Signature = signing_key.sign(&msg);
+        let sig: DerSignature = raw_sig.normalize_s().to_der();
         let pinned = PinnedSeKey {
             key_id: key_id.to_string(),
             se_public_key_x963: se_pub,
@@ -493,5 +493,34 @@ mod tests {
                 &serde_json::to_vec(&attacker_blob).unwrap(),
             )
             .is_err());
+
+        // High-S malleable twin (r, n - s) MUST be rejected fail-closed even though raw ECDSA verifies it
+        let low_der = decode_hex_bounded(
+            &blob.se_signature_der_hex,
+            "se_signature_der_hex",
+            MAX_SE_DER_SIG_BYTES,
+        )
+        .unwrap();
+        let low_sig = P256Signature::from_der(&low_der).unwrap();
+        let (r_scalar, s_scalar) = low_sig.split_scalars();
+        let high_s_sig = P256Signature::from_scalars(r_scalar, -s_scalar).unwrap();
+        assert_ne!(high_s_sig, low_sig);
+        assert_eq!(high_s_sig.normalize_s(), low_sig);
+        let mut high_s_blob = blob.clone();
+        high_s_blob.se_signature_der_hex = encode_hex(high_s_sig.to_der().as_bytes());
+        let high_s_err = verifier
+            .verify_attestation(
+                AttestationTier::HwSecureEnclave,
+                "mac-mini-se-1",
+                &ed_pub,
+                &payload_sha_a,
+                &ed_sig_a,
+                &serde_json::to_vec(&high_s_blob).unwrap(),
+            )
+            .unwrap_err();
+        assert!(
+            high_s_err.to_string().contains("high-S"),
+            "expected high-S rejection, got: {high_s_err}"
+        );
     }
 }

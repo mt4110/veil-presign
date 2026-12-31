@@ -1,11 +1,24 @@
 //! Direct production-code Kani verification harnesses for `veil-presign`.
 //!
 //! Every harness here invokes the actual production functions exported by
-//! `crate::canonical` and `crate::verify` (zero boolean shadow models).
+//! `crate::canonical`, `crate::rotation`, and `crate::verify` (zero boolean shadow models).
 
 use crate::canonical::{
-    ct_eq_32, decode_hex_bytes_fixed, encode_hex_into, validate_layers,
-    write_canonical_header_fixed, DOMAIN_PREFIX,
+    ct_eq_32, decode_hex_bytes_fixed, encode_hex_into, is_valid_key_id_byte, validate_key_id_bytes,
+    validate_layers, write_canonical_header_fixed, write_canonical_header_fixed_bytes,
+    CanonicalHeaderBuf, CANONICAL_HEADER_CAPACITY, DOMAIN_PREFIX, MAX_KEY_ID_LEN,
+};
+use crate::rotation::{
+    advance_bundle_epoch, check_bundle_epoch_monotonic, check_managed_key_temporal_window,
+    check_offline_sync_gate, check_revocation_precedence_bytes, compute_effective_expiry_unix,
+    compute_rotated_grace_until_unix, is_strictly_ascending_scope_bytes,
+    is_valid_purpose_scope_byte, parse_trust_bundle_schema_bytes, scope_bytes_eq,
+    select_next_trust_bundle_schema, validate_canonical_purpose_scopes_bytes,
+    validate_purpose_scope_bytes, validate_schema_purpose_scopes_bytes,
+    verify_purpose_scope_gate_bytes, ManagedDeviceKey, OfflineSyncPolicy, PurposeScopeGateDenial,
+    PurposeScopeValidationError, RevocationEntryBytes, RevocationPrecedenceDenial, RevocationScope,
+    SchemaScopeCompatError, TrustBundleSchemaVersion, MAX_PURPOSE_SCOPES_PER_KEY,
+    MAX_PURPOSE_SCOPE_LEN, TRUST_BUNDLE_SCHEMA_V1, TRUST_BUNDLE_SCHEMA_V2,
 };
 use crate::types::{DefenseLayer, HostBinding, HostContext, SubjectKind, SCHEMA_VERSION_V1};
 use crate::verify::{verify_host_binding, verify_temporal_and_epoch};
@@ -264,4 +277,526 @@ fn proof_prod_canonical_domain_separation_and_injectivity() {
         }
     }
     assert!(differs);
+}
+
+/// Proof 7: Production `validate_purpose_scope_bytes` strictly enforces `1..=64` byte bounds,
+/// `[a-z0-9._-]` character class, and unconditionally rejects empty strings, wildcards (`*`, `?`),
+/// uppercase ASCII, control/non-ASCII bytes, and the reserved blanket token `"all"`.
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_prod_purpose_scope_bytes_rejects_wildcards_all_and_invalid_chars() {
+    let raw: [u8; 4] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= 4);
+    let slice = &raw[..len];
+
+    let res = validate_purpose_scope_bytes(slice);
+
+    let is_all = len == 3 && raw[0] == b'a' && raw[1] == b'l' && raw[2] == b'l';
+    let mut chars_ok = true;
+    let mut i = 0;
+    while i < len {
+        if !is_valid_purpose_scope_byte(raw[i]) {
+            chars_ok = false;
+        }
+        i += 1;
+    }
+    let expected_ok = !slice.is_empty() && !is_all && chars_ok;
+    assert!(res.is_ok() == expected_ok);
+
+    if is_all {
+        assert!(matches!(res, Err(PurposeScopeValidationError::ReservedAll)));
+    }
+    if slice.len() == 1 && (raw[0] == b'*' || raw[0] == b'?' || raw[0] == b'A' || raw[0] == b'/') {
+        assert!(res.is_err());
+    }
+}
+
+/// Proof 7b: Exact 64 B / 65 B upper-length boundary of `validate_purpose_scope_bytes`.
+#[kani::proof]
+#[kani::unwind(66)]
+fn proof_prod_purpose_scope_bytes_max_len_boundary() {
+    let max_valid = [b'a'; MAX_PURPOSE_SCOPE_LEN];
+    let over_max = [b'a'; MAX_PURPOSE_SCOPE_LEN + 1];
+    assert!(validate_purpose_scope_bytes(&max_valid).is_ok());
+    assert!(matches!(
+        validate_purpose_scope_bytes(&over_max),
+        Err(PurposeScopeValidationError::EmptyOrTooLong)
+    ));
+}
+
+/// Proof 8: Production `validate_canonical_purpose_scopes_bytes` accepts scope lists iff
+/// count `<= MAX_PURPOSE_SCOPES_PER_KEY` (32), every element passes `validate_purpose_scope_bytes`,
+/// and adjacent elements are strictly ascending (`prev < next`, rejecting duplicates and inversions).
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_prod_canonical_purpose_scopes_strict_order_and_bounds() {
+    let a_raw: [u8; 2] = kani::any();
+    let b_raw: [u8; 2] = kani::any();
+    let a_len: usize = kani::any();
+    let b_len: usize = kani::any();
+    kani::assume(a_len <= 2 && b_len <= 2);
+
+    let a = &a_raw[..a_len];
+    let b = &b_raw[..b_len];
+    let pair = [a, b];
+
+    let res = validate_canonical_purpose_scopes_bytes(&pair);
+    let expected_ok = validate_purpose_scope_bytes(a).is_ok()
+        && validate_purpose_scope_bytes(b).is_ok()
+        && is_strictly_ascending_scope_bytes(a, b);
+    assert!(res.is_ok() == expected_ok);
+
+    // Duplicate adjacent valid scopes must always be rejected.
+    if validate_purpose_scope_bytes(a).is_ok() {
+        let dup = [a, a];
+        assert!(validate_canonical_purpose_scopes_bytes(&dup).is_err());
+    }
+
+    // Exceeding MAX_PURPOSE_SCOPES_PER_KEY (33 items) must always fail closed.
+    let too_many = [&b"a"[..]; MAX_PURPOSE_SCOPES_PER_KEY + 1];
+    assert!(validate_canonical_purpose_scopes_bytes(&too_many).is_err());
+}
+
+/// Proof 9a: Production `parse_trust_bundle_schema_bytes` and `TrustBundleSchemaVersion::domain_prefix`
+/// exact schema parsing and domain separation (concrete 28-29 B constants separated from symbolic scope loops).
+#[kani::proof]
+#[kani::unwind(32)]
+fn proof_prod_trust_bundle_schema_parsing_and_domain_separation() {
+    assert!(
+        parse_trust_bundle_schema_bytes(TRUST_BUNDLE_SCHEMA_V1.as_bytes())
+            == Some(TrustBundleSchemaVersion::V1)
+    );
+    assert!(
+        parse_trust_bundle_schema_bytes(TRUST_BUNDLE_SCHEMA_V2.as_bytes())
+            == Some(TrustBundleSchemaVersion::V2)
+    );
+
+    // Arbitrary 4-byte strings never accidentally parse as a valid trust bundle schema.
+    let arbitrary_schema: [u8; 4] = kani::any();
+    assert!(parse_trust_bundle_schema_bytes(&arbitrary_schema).is_none());
+
+    // Domain separation: V1 and V2 prefixes have identical fixed framing length and differ before payload.
+    let d1 = TrustBundleSchemaVersion::V1.domain_prefix();
+    let d2 = TrustBundleSchemaVersion::V2.domain_prefix();
+    assert!(d1.len() == d2.len());
+    assert!(!scope_bytes_eq(d1, d2));
+}
+
+/// Proof 9b: Production `select_next_trust_bundle_schema` and `validate_schema_purpose_scopes_bytes`
+/// non-downgrade transitions and v1/v2 scope compatibility over symbolic inputs:
+/// - Schema v1 strictly forbids any non-empty `purpose_scopes`.
+/// - Once a bundle reaches v2, `select_next_trust_bundle_schema` NEVER downgrades back to v1.
+/// - Any key with non-empty `purpose_scopes` forces v2 on `init`/`rotate`/`revoke`.
+#[kani::proof]
+#[kani::unwind(5)]
+fn proof_prod_trust_bundle_v2_non_downgrade_and_schema_compat() {
+    // Symbolic transition proof across all (prev_schema, any_key_has_purpose_scopes) combinations.
+    let prev_tag: u8 = kani::any();
+    kani::assume(prev_tag < 3);
+    let prev_schema = match prev_tag {
+        0 => None,
+        1 => Some(TrustBundleSchemaVersion::V1),
+        _ => Some(TrustBundleSchemaVersion::V2),
+    };
+    let any_scoped: bool = kani::any();
+    let next_schema = select_next_trust_bundle_schema(prev_schema, any_scoped);
+
+    // Invariant 1: V2 -> V1 downgrade is impossible regardless of whether scoped keys remain.
+    if prev_schema == Some(TrustBundleSchemaVersion::V2) {
+        assert!(next_schema == TrustBundleSchemaVersion::V2);
+    }
+    // Invariant 2: Presence of any scoped key always forces V2.
+    if any_scoped {
+        assert!(next_schema == TrustBundleSchemaVersion::V2);
+    }
+    // Invariant 3: V1 only selected when prev was None/V1 AND zero keys carry purpose_scopes.
+    assert!(
+        (next_schema == TrustBundleSchemaVersion::V1)
+            == (prev_schema != Some(TrustBundleSchemaVersion::V2) && !any_scoped)
+    );
+
+    // Schema v1 vs v2 key scope compatibility check on 0 or 1 symbolic scope.
+    let has_scope: bool = kani::any();
+    let s_raw: [u8; 2] = kani::any();
+    let s_len: usize = kani::any();
+    kani::assume(s_len <= 2);
+    let one_scope = [&s_raw[..s_len]];
+    let empty_scopes: [&[u8]; 0] = [];
+    let scopes: &[&[u8]] = if has_scope { &one_scope } else { &empty_scopes };
+
+    let v1_compat = validate_schema_purpose_scopes_bytes(TrustBundleSchemaVersion::V1, scopes);
+    let v2_compat = validate_schema_purpose_scopes_bytes(TrustBundleSchemaVersion::V2, scopes);
+
+    if has_scope {
+        assert!(matches!(
+            v1_compat,
+            Err(SchemaScopeCompatError::V1ForbidsPurposeScopes)
+        ));
+        assert!(v2_compat.is_ok() == validate_purpose_scope_bytes(&s_raw[..s_len]).is_ok());
+    } else {
+        assert!(v1_compat.is_ok());
+        assert!(v2_compat.is_ok());
+    }
+}
+
+/// Proof 10: Production `verify_purpose_scope_gate_bytes` enforces fail-closed admission:
+/// - `required_purpose_scope == None` MUST fail closed whenever a key has non-empty `purpose_scopes`.
+/// - `required_purpose_scope == Some(_)` MUST fail closed whenever a key is unscoped (`is_empty()`).
+/// - Invalid/wildcard/`"all"` scopes in either `required_purpose_scope` or `key_purpose_scopes`
+///   MUST fail closed even if both sides carry identical invalid bytes.
+#[kani::proof]
+#[kani::unwind(6)]
+fn proof_prod_purpose_scope_verification_gate_fail_closed() {
+    let key_count: usize = kani::any();
+    kani::assume(key_count <= 2);
+
+    let k0_raw: [u8; 3] = kani::any();
+    let k1_raw: [u8; 3] = kani::any();
+    let k0_len: usize = kani::any();
+    let k1_len: usize = kani::any();
+    kani::assume(k0_len <= 3 && k1_len <= 3);
+
+    let key_arr = [&k0_raw[..k0_len], &k1_raw[..k1_len]];
+    let key_scopes = &key_arr[..key_count];
+
+    let has_req: bool = kani::any();
+    let req_raw: [u8; 3] = kani::any();
+    let req_len: usize = kani::any();
+    kani::assume(req_len <= 3);
+    let req_opt: Option<&[u8]> = if has_req {
+        Some(&req_raw[..req_len])
+    } else {
+        None
+    };
+
+    let res = verify_purpose_scope_gate_bytes(key_scopes, req_opt);
+
+    // Critical Lv 54/61 invariant: omitted required_purpose_scope on a scoped key MUST fail closed.
+    if !has_req && key_count > 0 {
+        assert!(res.is_err());
+        if validate_purpose_scope_bytes(key_arr[0]).is_ok()
+            && (key_count == 1 || validate_purpose_scope_bytes(key_arr[1]).is_ok())
+        {
+            assert!(matches!(
+                res,
+                Err(PurposeScopeGateDenial::PurposeScopeRequiredForScopedKey)
+            ));
+        }
+    }
+
+    // Critical invariant: requesting a scope on a legacy unscoped key MUST fail closed.
+    if has_req && key_count == 0 {
+        assert!(res.is_err());
+    }
+
+    let mut all_key_scopes_valid = true;
+    let mut matched = false;
+    let mut i = 0;
+    while i < key_count {
+        if validate_purpose_scope_bytes(key_scopes[i]).is_err() {
+            all_key_scopes_valid = false;
+        }
+        if has_req && scope_bytes_eq(key_scopes[i], &req_raw[..req_len]) {
+            matched = true;
+        }
+        i += 1;
+    }
+
+    let expected_ok = if !all_key_scopes_valid {
+        false
+    } else if !has_req {
+        key_count == 0
+    } else {
+        validate_purpose_scope_bytes(&req_raw[..req_len]).is_ok() && key_count > 0 && matched
+    };
+
+    assert!(res.is_ok() == expected_ok);
+}
+
+/// Proof 11: Production `ManagedDeviceKey::effective_expiry_unix`, `compute_rotated_grace_until_unix`,
+/// and `check_managed_key_temporal_window` strictly satisfy `effective == min(not_after, grace)`,
+/// never extend key lifetime across repeated rotations, and fail closed outside `[not_before, effective)`.
+#[kani::proof]
+fn proof_prod_effective_expiry_and_rotated_grace_monotonic_bounds() {
+    let not_before: u64 = kani::any();
+    let not_after: u64 = kani::any();
+    let grace_until: Option<u64> = kani::any();
+    let now: u64 = kani::any();
+
+    let key = ManagedDeviceKey {
+        key_id: String::new(),
+        device_id: String::new(),
+        public_key_hex: String::new(),
+        not_before_unix: not_before,
+        not_after_unix: not_after,
+        grace_until_unix: grace_until,
+        rotated_from_key_id: None,
+        purpose_scopes: Vec::new(),
+    };
+    let eff = key.effective_expiry_unix();
+    assert!(eff == compute_effective_expiry_unix(not_after, grace_until));
+    assert!(eff <= not_after);
+    if let Some(g) = grace_until {
+        assert!(eff <= g);
+        assert!(eff == if not_after < g { not_after } else { g });
+    } else {
+        assert!(eff == not_after);
+    }
+
+    let win_res = check_managed_key_temporal_window(now, not_before, not_after, grace_until);
+    let expected_win_ok = not_after > not_before && now >= not_before && now < eff;
+    assert!(win_res.is_ok() == expected_win_ok);
+
+    // Rotation grace bounding: rotating at `rotate_now` with `grace_secs` never extends expiry.
+    let rotate_now: u64 = kani::any();
+    let grace_secs: u64 = kani::any();
+    let next_grace =
+        compute_rotated_grace_until_unix(not_after, grace_until, rotate_now, grace_secs);
+    match next_grace {
+        None => {
+            if grace_secs > 0 && eff > rotate_now {
+                // Only possible if saturating_add + min collapsed <= rotate_now, which cannot happen when eff > rotate_now and grace_secs > 0.
+                unreachable!(
+                    "active key with positive grace_secs must receive bounded grace > rotate_now"
+                );
+            }
+        }
+        Some(g_new) => {
+            assert!(grace_secs > 0);
+            assert!(g_new > rotate_now);
+            assert!(g_new <= not_after);
+            assert!(g_new <= eff);
+            assert!(g_new <= rotate_now.saturating_add(grace_secs));
+        }
+    }
+}
+
+/// Proof 12: Production `check_revocation_precedence_bytes` and `advance_bundle_epoch` enforce
+/// key-revocation precedence, device-wide Kill-Switch revocation over all keys of that device,
+/// and overflow-safe strictly monotonic epoch increments (`next == prev + 1`, `0` and `u64::MAX` rejected).
+#[kani::proof]
+fn proof_prod_revocation_precedence_and_epoch_advance() {
+    let prev_epoch: u64 = kani::any();
+    let adv = advance_bundle_epoch(prev_epoch);
+    if prev_epoch == 0 || prev_epoch == u64::MAX {
+        assert!(adv.is_err());
+    } else {
+        let next = match adv {
+            Ok(v) => v,
+            Err(_) => panic!("valid epoch must advance"),
+        };
+        assert!(next == prev_epoch + 1 && next > prev_epoch && next >= 2);
+    }
+
+    let r0_is_dev: bool = kani::any();
+    let r0_has_kid: bool = kani::any();
+    let r0_kid: [u8; 2] = kani::any();
+    let r0_dev: [u8; 2] = kani::any();
+
+    let r1_is_dev: bool = kani::any();
+    let r1_has_kid: bool = kani::any();
+    let r1_kid: [u8; 2] = kani::any();
+    let r1_dev: [u8; 2] = kani::any();
+
+    let entries = [
+        RevocationEntryBytes {
+            scope: if r0_is_dev {
+                RevocationScope::Device
+            } else {
+                RevocationScope::Key
+            },
+            key_id: if r0_has_kid { Some(&r0_kid[..]) } else { None },
+            device_id: &r0_dev[..],
+        },
+        RevocationEntryBytes {
+            scope: if r1_is_dev {
+                RevocationScope::Device
+            } else {
+                RevocationScope::Key
+            },
+            key_id: if r1_has_kid { Some(&r1_kid[..]) } else { None },
+            device_id: &r1_dev[..],
+        },
+    ];
+
+    let signer_kid: [u8; 2] = kani::any();
+    let has_matched_dev: bool = kani::any();
+    let matched_dev: [u8; 2] = kani::any();
+    let dev_opt: Option<&[u8]> = if has_matched_dev {
+        Some(&matched_dev[..])
+    } else {
+        None
+    };
+
+    let res = check_revocation_precedence_bytes(&entries, &signer_kid[..], dev_opt);
+
+    let key_hit = (r0_has_kid && r0_kid == signer_kid) || (r1_has_kid && r1_kid == signer_kid);
+    let dev_hit = has_matched_dev
+        && ((r0_is_dev && r0_dev == matched_dev) || (r1_is_dev && r1_dev == matched_dev));
+
+    assert!(res.is_err() == (key_hit || dev_hit));
+    if key_hit {
+        // Key revocation always takes precedence even when device revocation is also present.
+        assert!(matches!(
+            res,
+            Err(RevocationPrecedenceDenial::KeyRevoked { .. })
+        ));
+    } else if dev_hit {
+        assert!(matches!(
+            res,
+            Err(RevocationPrecedenceDenial::DeviceRevoked { .. })
+        ));
+    }
+}
+
+/// Proof 13: Production `check_bundle_epoch_monotonic` and `check_offline_sync_gate` strictly
+/// reject zero epoch, epoch rollback below `max(min_bundle_epoch, last_verified_bundle_epoch)`,
+/// bundle clock rollback, `sync_required`, zero/future `last_sync_unix`, missing `last_sync_unix`
+/// under a staleness cap, and stale offline bundles (`now_unix - last_sync_unix > max_stale`).
+#[kani::proof]
+fn proof_prod_bundle_epoch_monotonic_and_offline_staleness_fail_closed() {
+    let bundle_epoch: u64 = kani::any();
+    let min_bundle_epoch: u64 = kani::any();
+    let now_unix: u64 = kani::any();
+    let bundle_updated_at_unix: u64 = kani::any();
+    let has_sync: bool = kani::any();
+    let sync = OfflineSyncPolicy {
+        max_offline_staleness_secs: kani::any(),
+        last_sync_unix: kani::any(),
+        last_verified_bundle_epoch: kani::any(),
+        sync_required: kani::any(),
+    };
+    let sync_opt = if has_sync { Some(&sync) } else { None };
+
+    let epoch_res = check_bundle_epoch_monotonic(bundle_epoch, min_bundle_epoch, sync_opt);
+    let expected_epoch_ok = bundle_epoch >= 1
+        && bundle_epoch >= min_bundle_epoch
+        && (!has_sync || bundle_epoch >= sync.last_verified_bundle_epoch);
+    assert!(epoch_res.is_ok() == expected_epoch_ok);
+
+    let sync_res = check_offline_sync_gate(now_unix, bundle_updated_at_unix, sync_opt);
+    let expected_sync_ok = if now_unix < bundle_updated_at_unix {
+        false
+    } else if !has_sync {
+        true
+    } else if sync.sync_required {
+        false
+    } else {
+        let last_sync_ok = match sync.last_sync_unix {
+            Some(ls) => ls > 0 && ls <= now_unix,
+            None => true,
+        };
+        let staleness_ok = match sync.max_offline_staleness_secs {
+            Some(max_s) => match sync.last_sync_unix {
+                Some(ls) if ls > 0 && ls <= now_unix => (now_unix - ls) <= max_s,
+                _ => false,
+            },
+            None => true,
+        };
+        last_sync_ok && staleness_ok
+    };
+    assert!(sync_res.is_ok() == expected_sync_ok);
+}
+
+/// Proof 14: Production `CanonicalHeaderBuf` (`CANONICAL_HEADER_CAPACITY = 384`),
+/// `validate_key_id_bytes`, and `write_canonical_header_fixed_bytes` never panic or silently
+/// truncate for any `signer_key_id` up to max valid length 128 B with `u32::MAX`/`u64::MAX`
+/// fields across all `SubjectKind` variants, and strictly return `None` when overflowing 384 B.
+#[kani::proof]
+#[kani::unwind(12)]
+fn proof_prod_canonical_header_capacity_and_overflow_fail_closed() {
+    // 1. Validate `validate_key_id_bytes` exact byte/length contract on symbolic 0..=3 B.
+    let kid_small: [u8; 3] = kani::any();
+    let kid_small_len: usize = kani::any();
+    kani::assume(kid_small_len <= 3);
+    let mut small_chars_ok = kid_small_len >= 1;
+    let mut c = 0;
+    while c < kid_small_len {
+        if !is_valid_key_id_byte(kid_small[c]) {
+            small_chars_ok = false;
+        }
+        c += 1;
+    }
+    assert!(validate_key_id_bytes(&kid_small[..kid_small_len]).is_ok() == small_chars_ok);
+
+    // 2. Atomic fail-closed `CanonicalHeaderBuf::push_byte` / `push_slice` across ALL 0..=384 start positions.
+    let start_len: usize = kani::any();
+    kani::assume(start_len <= CANONICAL_HEADER_CAPACITY);
+    let chunk: [u8; 8] = kani::any();
+    let chunk_len: usize = kani::any();
+    kani::assume(chunk_len <= 8);
+
+    let mut buf = CanonicalHeaderBuf::new();
+    buf.len = start_len;
+    let push_res = buf.push_slice(&chunk[..chunk_len]);
+    if start_len + chunk_len <= CANONICAL_HEADER_CAPACITY {
+        assert!(push_res.is_some());
+        assert!(buf.len == start_len + chunk_len);
+    } else {
+        assert!(push_res.is_none());
+        assert!(buf.len == start_len);
+    }
+
+    let mut byte_buf = CanonicalHeaderBuf::new();
+    byte_buf.len = start_len;
+    let single_byte: u8 = kani::any();
+    let byte_res = byte_buf.push_byte(single_byte);
+    if start_len < CANONICAL_HEADER_CAPACITY {
+        assert!(byte_res.is_some());
+        assert!(byte_buf.len == start_len + 1);
+        assert!(byte_buf.data[start_len] == single_byte);
+    } else {
+        assert!(byte_res.is_none());
+        assert!(byte_buf.len == start_len);
+    }
+}
+
+/// Proof 14b: Exact worst-case `MAX_KEY_ID_LEN` (128 B) + `u32::MAX`/`u64::MAX` capacity safety
+/// across all 7 `SubjectKind` variants and exact overflow boundary (`> 384 B` returns `None`).
+#[kani::proof]
+#[kani::unwind(200)]
+fn proof_prod_canonical_header_worst_case_max_key_id_and_overflow() {
+    assert!(validate_key_id_bytes(&[b'k'; MAX_KEY_ID_LEN]).is_ok());
+    assert!(validate_key_id_bytes(&[b'k'; MAX_KEY_ID_LEN + 1]).is_err());
+
+    let kind_idx: u8 = kani::any();
+    kani::assume(kind_idx < 7);
+    let kind = subject_kind_from_index(kind_idx);
+    let kind_bytes = kind.as_str().as_bytes();
+
+    // Worst-case valid signer_key_id (128 B) with u32::MAX / u64::MAX numeric widths fits in 384 B.
+    let max_key = [b'k'; MAX_KEY_ID_LEN];
+    let worst_hdr = must_header(write_canonical_header_fixed_bytes(
+        u32::MAX,
+        kind,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        &max_key,
+    ));
+    let expected_worst_len = 178 + MAX_KEY_ID_LEN + 18 + kind_bytes.len() + 1;
+    assert!(worst_hdr.len == expected_worst_len);
+    assert!(worst_hdr.len <= CANONICAL_HEADER_CAPACITY);
+    assert!(worst_hdr.data[worst_hdr.len - 1] == b'"');
+
+    // Minimum-width numeric boundary (0 / 0 / 0 / 0) with 128 B signer_key_id also fits without truncation.
+    let min_hdr = must_header(write_canonical_header_fixed_bytes(
+        0, kind, 0, 0, 0, &max_key,
+    ));
+    let expected_min_len = 112 + MAX_KEY_ID_LEN + 18 + kind_bytes.len() + 1;
+    assert!(min_hdr.len == expected_min_len);
+    assert!(min_hdr.data[min_hdr.len - 1] == b'"');
+
+    // Exact capacity boundary: key_len = 190 overflows 384 B (178 + 190 + 18 + >=6 + 1 >= 393 > 384) -> None.
+    let over_key = [b'k'; 190];
+    assert!(write_canonical_header_fixed_bytes(
+        u32::MAX,
+        kind,
+        u64::MAX,
+        u64::MAX,
+        u64::MAX,
+        &over_key,
+    )
+    .is_none());
 }
