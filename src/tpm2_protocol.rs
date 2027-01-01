@@ -13,11 +13,13 @@ use p256::ecdsa::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -35,6 +37,7 @@ pub const DEFAULT_TPMRM_DEVICE_PATH: &str = "/dev/tpmrm0";
 pub const TPM_ST_NO_SESSIONS: u16 = 0x8001;
 pub const TPM_ST_SESSIONS: u16 = 0x8002;
 pub const TPM_ST_ATTEST_QUOTE: u16 = 0x8018;
+pub const TPM_ST_CREATION: u16 = 0x8021;
 
 pub const TPM_RC_SUCCESS: u32 = 0x0000_0000;
 pub const TPM_RC_FAILURE: u32 = 0x0000_0101;
@@ -43,13 +46,19 @@ pub const TPM_RC_VALUE: u32 = 0x0000_0084;
 pub const TPM_RC_HANDLE: u32 = 0x0000_008B;
 pub const TPM_RC_SIZE: u32 = 0x0000_0095;
 
+pub const TPM2_CC_CREATE_PRIMARY: u32 = 0x0000_0131;
 pub const TPM2_CC_QUOTE: u32 = 0x0000_0158;
+pub const TPM2_CC_FLUSH_CONTEXT: u32 = 0x0000_0165;
 pub const TPM2_CC_READ_PUBLIC: u32 = 0x0000_0173;
 pub const TPM2_CC_GET_CAPABILITY: u32 = 0x0000_017A;
 pub const TPM2_CC_PCR_READ: u32 = 0x0000_017E;
 
 #[allow(non_upper_case_globals)]
+pub const TPM2_CC_CreatePrimary: u32 = TPM2_CC_CREATE_PRIMARY;
+#[allow(non_upper_case_globals)]
 pub const TPM2_CC_Quote: u32 = TPM2_CC_QUOTE;
+#[allow(non_upper_case_globals)]
+pub const TPM2_CC_FlushContext: u32 = TPM2_CC_FLUSH_CONTEXT;
 #[allow(non_upper_case_globals)]
 pub const TPM2_CC_ReadPublic: u32 = TPM2_CC_READ_PUBLIC;
 #[allow(non_upper_case_globals)]
@@ -57,6 +66,7 @@ pub const TPM2_CC_GetCapability: u32 = TPM2_CC_GET_CAPABILITY;
 #[allow(non_upper_case_globals)]
 pub const TPM2_CC_PCR_Read: u32 = TPM2_CC_PCR_READ;
 
+pub const TPM_CAP_HANDLES: u32 = 0x0000_0001;
 pub const TPM_CAP_PCRS: u32 = 0x0000_0005;
 pub const TPM_CAP_TPM_PROPERTIES: u32 = 0x0000_0006;
 
@@ -73,8 +83,12 @@ pub const TPM_ALG_ECC: u16 = 0x0023;
 pub const TPM_ECC_NIST_P256: u16 = 0x0003;
 
 pub const TPM_GENERATED_VALUE: u32 = 0xFF54_4347;
+pub const TPM_RH_OWNER: u32 = 0x4000_0001;
+pub const TPM_RH_NULL: u32 = 0x4000_0007;
 pub const TPM_RS_PW: u32 = 0x4000_0009;
 
+pub const TPM_HT_TRANSIENT_MIN: u32 = 0x8000_0000;
+pub const TPM_HT_TRANSIENT_MAX: u32 = 0x80FF_FFFF;
 pub const TPM_HT_PERSISTENT_MIN: u32 = 0x8100_0000;
 pub const TPM_HT_PERSISTENT_MAX: u32 = 0x81FF_FFFF;
 pub const DEFAULT_TPM2_PERSISTENT_AK_HANDLE: u32 = 0x8101_0001;
@@ -83,6 +97,7 @@ pub const DEFAULT_TPM2_PERSISTENT_AK_HANDLE: u32 = 0x8101_0001;
 pub const TPMA_OBJECT_FIXED_TPM: u32 = 0x0000_0002;
 pub const TPMA_OBJECT_FIXED_PARENT: u32 = 0x0000_0010;
 pub const TPMA_OBJECT_SENSITIVE_DATA_ORIGIN: u32 = 0x0000_0020;
+pub const TPMA_OBJECT_USER_WITH_AUTH: u32 = 0x0000_0040;
 pub const TPMA_OBJECT_RESTRICTED: u32 = 0x0001_0000;
 pub const TPMA_OBJECT_DECRYPT: u32 = 0x0002_0000;
 pub const TPMA_OBJECT_SIGN_ENCRYPT: u32 = 0x0004_0000;
@@ -163,6 +178,111 @@ pub fn validate_persistent_handle(handle: u32) -> Result<u32, PresignError> {
         )));
     }
     Ok(handle)
+}
+
+pub fn validate_transient_handle(handle: u32) -> Result<u32, PresignError> {
+    if !(TPM_HT_TRANSIENT_MIN..=TPM_HT_TRANSIENT_MAX).contains(&handle) {
+        return Err(PresignError::InvalidField(
+            "TPM2 transient handle outside 0x80000000..=0x80ffffff".to_owned(),
+        ));
+    }
+    Ok(handle)
+}
+
+pub fn validate_sign_handle(handle: u32) -> Result<u32, PresignError> {
+    if (TPM_HT_PERSISTENT_MIN..=TPM_HT_PERSISTENT_MAX).contains(&handle)
+        || (TPM_HT_TRANSIENT_MIN..=TPM_HT_TRANSIENT_MAX).contains(&handle)
+    {
+        return Ok(handle);
+    }
+    Err(PresignError::InvalidField(
+        "TPM2 sign handle outside transient (0x80000000..=0x80ffffff) and persistent (0x81000000..=0x81ffffff) ranges"
+            .to_owned(),
+    ))
+}
+
+/// Pure allowlist of NV-safe TCG TPM 2.0 command codes permitted over `/dev/tpmrm[0-9]+`.
+///
+/// Explicitly forbids all NV storage mutation, handle persistence (`EvictControl`),
+/// hierarchy auth changes, `Clear`, `Shutdown`, and PCR extension commands.
+pub const fn is_nv_safe_tpm2_command(command_code: u32) -> bool {
+    matches!(
+        command_code,
+        TPM2_CC_GET_CAPABILITY
+            | TPM2_CC_PCR_READ
+            | TPM2_CC_READ_PUBLIC
+            | TPM2_CC_CREATE_PRIMARY
+            | TPM2_CC_QUOTE
+            | TPM2_CC_FLUSH_CONTEXT
+    )
+}
+
+/// Transient primary key hierarchy selection for NV-safe `TPM2_CreatePrimary`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tpm2TransientHierarchy {
+    Null,
+    Owner,
+}
+
+impl Tpm2TransientHierarchy {
+    pub const fn handle(self) -> u32 {
+        match self {
+            Self::Null => TPM_RH_NULL,
+            Self::Owner => TPM_RH_OWNER,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Null => "null",
+            Self::Owner => "owner",
+        }
+    }
+}
+
+impl fmt::Display for Tpm2TransientHierarchy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Tpm2TransientHierarchy {
+    type Err = PresignError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "null" => Ok(Self::Null),
+            "owner" => Ok(Self::Owner),
+            other => Err(PresignError::InvalidField(format!(
+                "unsupported TPM2 transient hierarchy '{other}' (expected 'null' or 'owner')"
+            ))),
+        }
+    }
+}
+
+fn validate_transient_primary_hierarchy(hierarchy: u32) -> Result<u32, PresignError> {
+    if hierarchy != TPM_RH_NULL && hierarchy != TPM_RH_OWNER {
+        return Err(PresignError::InvalidField(format!(
+            "TPM2_CreatePrimary hierarchy 0x{hierarchy:08x} forbidden (only TPM_RH_NULL 0x{TPM_RH_NULL:08x} or TPM_RH_OWNER 0x{TPM_RH_OWNER:08x} permitted)"
+        )));
+    }
+    Ok(hierarchy)
+}
+
+/// Left-zero-pad a 1..=32 byte big-endian TPM2 ECC coordinate or ECDSA scalar to 32 bytes.
+/// Real TPM 2.0 hardware (Infineon, STMicro, Intel fTPM) may omit leading 0x00 bytes.
+fn decode_tpm2_be_scalar_32(raw: &[u8], label: &'static str) -> Result<[u8; 32], PresignError> {
+    if raw.is_empty() || raw.len() > 32 {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "TPM2 {label} length {} must be in 1..=32 bytes",
+            raw.len()
+        )));
+    }
+    let mut out = [0u8; 32];
+    let offset = 32 - raw.len();
+    out[offset..].copy_from_slice(raw);
+    Ok(out)
 }
 
 /// Bounds-checked zero-panic big-endian reader for TPM 2.0 wire frames.
@@ -471,6 +591,7 @@ pub struct TpmTaggedProperty {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tpm2CapabilityData {
+    Handles(Vec<u32>),
     TpmProperties(Vec<TpmTaggedProperty>),
     Pcrs(Vec<(u16, Vec<u8>)>),
 }
@@ -487,7 +608,10 @@ pub fn build_tpm2_get_capability_command(
     property: u32,
     property_count: u32,
 ) -> Result<Vec<u8>, PresignError> {
-    if capability != TPM_CAP_TPM_PROPERTIES && capability != TPM_CAP_PCRS {
+    if capability != TPM_CAP_HANDLES
+        && capability != TPM_CAP_TPM_PROPERTIES
+        && capability != TPM_CAP_PCRS
+    {
         return Err(PresignError::InvalidField(format!(
             "unsupported TPM2 capability 0x{capability:08x}"
         )));
@@ -533,6 +657,19 @@ pub fn parse_tpm2_get_capability_response(
     };
     let capability = cur.read_u32()?;
     let data = match capability {
+        TPM_CAP_HANDLES => {
+            let count = cur.read_u32()?;
+            if count > MAX_CAPABILITY_PROPERTIES {
+                return Err(PresignError::AttestationPolicyViolation(format!(
+                    "TPM_CAP_HANDLES count {count} exceeds {MAX_CAPABILITY_PROPERTIES}"
+                )));
+            }
+            let mut handles = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                handles.push(cur.read_u32()?);
+            }
+            Tpm2CapabilityData::Handles(handles)
+        }
         TPM_CAP_TPM_PROPERTIES => {
             let count = cur.read_u32()?;
             if count > MAX_CAPABILITY_PROPERTIES {
@@ -684,28 +821,14 @@ fn compute_tpm2_object_name(tpmt_public_bytes: &[u8]) -> Vec<u8> {
     name
 }
 
-pub fn parse_tpm2_read_public_response(
-    frame: &[u8],
-) -> Result<Tpm2ReadPublicResponse, PresignError> {
-    let hdr = Tpm2Header::parse_exact_frame(frame)?;
-    if hdr.code != TPM_RC_SUCCESS {
-        return Err(PresignError::AttestationPolicyViolation(format!(
-            "TPM2_ReadPublic failed with response code 0x{:08x}",
-            hdr.code
-        )));
-    }
-    if hdr.tag != TPM_ST_NO_SESSIONS {
-        return Err(PresignError::AttestationPolicyViolation(format!(
-            "TPM2_ReadPublic unexpected response tag 0x{:04x}",
-            hdr.tag
-        )));
-    }
-    let mut cur = Tpm2Cursor::new(&frame[TPM2_HEADER_BYTES..]);
-    let tpmt_public_bytes = cur.read_tpm2b(512, "outPublic")?;
+fn parse_p256_restricted_ak_tpmt_public(
+    tpmt_public_bytes: &[u8],
+    context: &'static str,
+) -> Result<(u32, [u8; 65]), PresignError> {
     if tpmt_public_bytes.is_empty() {
-        return Err(PresignError::AttestationPolicyViolation(
-            "TPM2_ReadPublic returned empty TPM2B_PUBLIC".to_owned(),
-        ));
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "{context} returned empty TPM2B_PUBLIC"
+        )));
     }
     let mut pcur = Tpm2Cursor::new(tpmt_public_bytes);
     let alg_type = pcur.read_u16()?;
@@ -726,12 +849,12 @@ pub fn parse_tpm2_read_public_response(
     {
         let missing = MANDATORY_TPM2_AK_OBJECT_ATTRIBUTES & !object_attributes;
         return Err(PresignError::AttestationPolicyViolation(format!(
-            "TPM2_ReadPublic AK object_attributes 0x{object_attributes:08x} missing mandatory restricted AK flags 0x{missing:08x} (required: fixedTPM|fixedParent|sensitiveDataOrigin|restricted|sign_encrypt)"
+            "{context} AK object_attributes 0x{object_attributes:08x} missing mandatory restricted AK flags 0x{missing:08x} (required: fixedTPM|fixedParent|sensitiveDataOrigin|restricted|sign_encrypt)"
         )));
     }
     if (object_attributes & TPMA_OBJECT_DECRYPT) != 0 {
         return Err(PresignError::AttestationPolicyViolation(format!(
-            "TPM2_ReadPublic AK object_attributes 0x{object_attributes:08x} sets forbidden TPMA_OBJECT_DECRYPT (0x{TPMA_OBJECT_DECRYPT:08x}) on restricted signing AK"
+            "{context} AK object_attributes 0x{object_attributes:08x} sets forbidden TPMA_OBJECT_DECRYPT (0x{TPMA_OBJECT_DECRYPT:08x}) on restricted signing AK"
         )));
     }
     let _auth_policy = pcur.read_tpm2b(64, "authPolicy")?;
@@ -765,20 +888,39 @@ pub fn parse_tpm2_read_public_response(
             "unsupported TPM2 ECC KDF 0x{kdf:04x} (expected TPM_ALG_NULL)"
         )));
     }
-    let x = pcur.read_tpm2b(32, "ecc_x")?;
-    let y = pcur.read_tpm2b(32, "ecc_y")?;
-    if x.len() != 32 || y.len() != 32 {
-        return Err(PresignError::AttestationPolicyViolation(
-            "TPM2 P-256 public point coordinates must each be 32 bytes".to_owned(),
-        ));
-    }
+    let x = decode_tpm2_be_scalar_32(pcur.read_tpm2b(32, "ecc_x")?, "ecc_x")?;
+    let y = decode_tpm2_be_scalar_32(pcur.read_tpm2b(32, "ecc_y")?, "ecc_y")?;
     pcur.finish_empty("TPMT_PUBLIC")?;
 
     let mut public_key_sec1 = [0u8; 65];
     public_key_sec1[0] = 0x04;
-    public_key_sec1[1..33].copy_from_slice(x);
-    public_key_sec1[33..65].copy_from_slice(y);
+    public_key_sec1[1..33].copy_from_slice(&x);
+    public_key_sec1[33..65].copy_from_slice(&y);
     validate_uncompressed_p256_sec1(&public_key_sec1)?;
+
+    Ok((object_attributes, public_key_sec1))
+}
+
+pub fn parse_tpm2_read_public_response(
+    frame: &[u8],
+) -> Result<Tpm2ReadPublicResponse, PresignError> {
+    let hdr = Tpm2Header::parse_exact_frame(frame)?;
+    if hdr.code != TPM_RC_SUCCESS {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "TPM2_ReadPublic failed with response code 0x{:08x}",
+            hdr.code
+        )));
+    }
+    if hdr.tag != TPM_ST_NO_SESSIONS {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "TPM2_ReadPublic unexpected response tag 0x{:04x}",
+            hdr.tag
+        )));
+    }
+    let mut cur = Tpm2Cursor::new(&frame[TPM2_HEADER_BYTES..]);
+    let tpmt_public_bytes = cur.read_tpm2b(512, "outPublic")?;
+    let (object_attributes, public_key_sec1) =
+        parse_p256_restricted_ak_tpmt_public(tpmt_public_bytes, "TPM2_ReadPublic")?;
 
     let name = cur.read_tpm2b(MAX_TPM2B_NAME_BYTES, "name")?.to_vec();
     let expected_name = compute_tpm2_object_name(tpmt_public_bytes);
@@ -803,6 +945,172 @@ pub fn parse_tpm2_read_public_response(
         name,
         qualified_name,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tpm2CreatePrimaryResponse {
+    pub transient_handle: u32,
+    pub object_attributes: u32,
+    pub public_key_sec1: [u8; 65],
+    pub name: Vec<u8>,
+    pub creation_hash: Vec<u8>,
+    pub creation_ticket_hierarchy: u32,
+}
+
+/// Build a TCG TPM 2.0 Part 3 `TPM2_CreatePrimary` command (`0x0000_0131`) creating a
+/// transient restricted NIST P-256 ECDSA(SHA-256) signing primary key under `TPM_RH_NULL`
+/// or `TPM_RH_OWNER` using an empty-password `TPM_RS_PW` authorization session.
+pub fn build_tpm2_create_primary_p256_ak_command(hierarchy: u32) -> Result<Vec<u8>, PresignError> {
+    validate_transient_primary_hierarchy(hierarchy)?;
+
+    // TPMT_PUBLIC template for restricted P-256 ECDSA(SHA-256) signing primary key.
+    let mut in_public = Vec::with_capacity(24);
+    in_public.extend_from_slice(&TPM_ALG_ECC.to_be_bytes());
+    in_public.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
+    in_public.extend_from_slice(&DEFAULT_TPM2_AK_OBJECT_ATTRIBUTES.to_be_bytes());
+    in_public.extend_from_slice(&0u16.to_be_bytes()); // authPolicy (empty TPM2B_DIGEST)
+    in_public.extend_from_slice(&TPM_ALG_NULL.to_be_bytes()); // symmetric = TPM_ALG_NULL
+    in_public.extend_from_slice(&TPM_ALG_ECDSA.to_be_bytes()); // scheme = TPM_ALG_ECDSA
+    in_public.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes()); // scheme.details.hashAlg = SHA256
+    in_public.extend_from_slice(&TPM_ECC_NIST_P256.to_be_bytes()); // curveID = NIST_P256
+    in_public.extend_from_slice(&TPM_ALG_NULL.to_be_bytes()); // kdf = TPM_ALG_NULL
+    in_public.extend_from_slice(&0u16.to_be_bytes()); // unique.ecc.x (empty)
+    in_public.extend_from_slice(&0u16.to_be_bytes()); // unique.ecc.y (empty)
+
+    let mut body = Vec::with_capacity(64);
+    // Handle area: primaryHandle
+    body.extend_from_slice(&hierarchy.to_be_bytes());
+    // Authorization area: single empty-password TPM_RS_PW session (9 bytes)
+    body.extend_from_slice(&9u32.to_be_bytes());
+    body.extend_from_slice(&TPM_RS_PW.to_be_bytes());
+    body.extend_from_slice(&0u16.to_be_bytes()); // nonceCaller (empty)
+    body.push(0x00); // sessionAttributes (PW session)
+    body.extend_from_slice(&0u16.to_be_bytes()); // hmac / auth (empty)
+                                                 // Parameters area:
+                                                 // 1. inSensitive (TPM2B_SENSITIVE_CREATE: size=4, userAuth=0x0000, data=0x0000)
+    push_tpm2b(&mut body, &[0u8; 4], 128, "inSensitive")?;
+    // 2. inPublic (TPM2B_PUBLIC)
+    push_tpm2b(&mut body, &in_public, 512, "inPublic")?;
+    // 3. outsideInfo (empty TPM2B_DATA)
+    body.extend_from_slice(&0u16.to_be_bytes());
+    // 4. creationPCR (empty TPML_PCR_SELECTION: count = 0)
+    body.extend_from_slice(&0u32.to_be_bytes());
+
+    finalize_tpm2_frame(TPM_ST_SESSIONS, TPM2_CC_CREATE_PRIMARY, &body)
+}
+
+pub fn parse_tpm2_create_primary_response(
+    frame: &[u8],
+) -> Result<Tpm2CreatePrimaryResponse, PresignError> {
+    let hdr = Tpm2Header::parse_exact_frame(frame)?;
+    if hdr.code != TPM_RC_SUCCESS {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "TPM2_CreatePrimary failed with response code 0x{:08x}",
+            hdr.code
+        )));
+    }
+    if hdr.tag != TPM_ST_SESSIONS {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "TPM2_CreatePrimary unexpected response tag 0x{:04x} (expected TPM_ST_SESSIONS)",
+            hdr.tag
+        )));
+    }
+    let mut cur = Tpm2Cursor::new(&frame[TPM2_HEADER_BYTES..]);
+    let transient_handle = validate_transient_handle(cur.read_u32()?)?;
+    let param_size = usize::try_from(cur.read_u32()?).map_err(|_| {
+        PresignError::AttestationPolicyViolation(
+            "TPM2_CreatePrimary parameterSize overflow".to_owned(),
+        )
+    })?;
+    let param_bytes = cur.read_bytes(param_size)?;
+
+    // Auth session response trailer (nonceTPM, sessionAttributes, hmac)
+    let _nonce_tpm = cur.read_tpm2b(64, "nonceTPM")?;
+    let _session_attrs = cur.read_u8()?;
+    let _hmac = cur.read_tpm2b(64, "hmac")?;
+    cur.finish_empty("TPM2_CreatePrimary response session trailer")?;
+
+    let mut pcur = Tpm2Cursor::new(param_bytes);
+    // 1. outPublic (TPM2B_PUBLIC)
+    let tpmt_public_bytes = pcur.read_tpm2b(512, "outPublic")?;
+    let (object_attributes, public_key_sec1) =
+        parse_p256_restricted_ak_tpmt_public(tpmt_public_bytes, "TPM2_CreatePrimary")?;
+    // 2. creationData (TPM2B_CREATION_DATA)
+    let creation_data = pcur.read_tpm2b(2048, "creationData")?;
+    // 3. creationHash (TPM2B_DIGEST)
+    let creation_hash = pcur.read_tpm2b(64, "creationHash")?.to_vec();
+    let creation_hash_arr: [u8; TPM2_SHA256_DIGEST_BYTES] =
+        creation_hash.as_slice().try_into().map_err(|_| {
+            PresignError::AttestationPolicyViolation(format!(
+                "TPM2_CreatePrimary creationHash length {} != 32",
+                creation_hash.len()
+            ))
+        })?;
+    let expected_creation_hash = sha256_bytes(creation_data);
+    if !ct_eq_32(&expected_creation_hash, &creation_hash_arr) {
+        return Err(PresignError::AttestationPolicyViolation(
+            "TPM2_CreatePrimary creationHash does not match SHA-256(creationData)".to_owned(),
+        ));
+    }
+    // 4. creationTicket (TPMT_TK_CREATION: tag=0x8021, hierarchy, digest)
+    let ticket_tag = pcur.read_u16()?;
+    if ticket_tag != TPM_ST_CREATION {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "TPM2_CreatePrimary creationTicket tag 0x{ticket_tag:04x} != TPM_ST_CREATION (0x{TPM_ST_CREATION:04x})"
+        )));
+    }
+    let creation_ticket_hierarchy = pcur.read_u32()?;
+    validate_transient_primary_hierarchy(creation_ticket_hierarchy)?;
+    let _ticket_digest = pcur.read_tpm2b(64, "creationTicket.digest")?;
+    // 5. name (TPM2B_NAME)
+    let name = pcur.read_tpm2b(MAX_TPM2B_NAME_BYTES, "name")?.to_vec();
+    let expected_name = compute_tpm2_object_name(tpmt_public_bytes);
+    if !ct_eq_slice(&name, &expected_name) {
+        return Err(PresignError::AttestationPolicyViolation(
+            "TPM2_CreatePrimary object name does not match SHA-256(TPMT_PUBLIC)".to_owned(),
+        ));
+    }
+    pcur.finish_empty("TPM2_CreatePrimary parameters")?;
+
+    Ok(Tpm2CreatePrimaryResponse {
+        transient_handle,
+        object_attributes,
+        public_key_sec1,
+        name,
+        creation_hash,
+        creation_ticket_hierarchy,
+    })
+}
+
+/// Build a TCG TPM 2.0 Part 3 §28.4 `TPM2_FlushContext` command (`0x0000_0165`, 14 bytes).
+/// Per Table 159, `flushHandle` is placed in the parameters area with `TPM_ST_NO_SESSIONS`.
+pub fn build_tpm2_flush_context_command(handle: u32) -> Result<Vec<u8>, PresignError> {
+    validate_transient_handle(handle)?;
+    let body = handle.to_be_bytes();
+    finalize_tpm2_frame(TPM_ST_NO_SESSIONS, TPM2_CC_FLUSH_CONTEXT, &body)
+}
+
+pub fn parse_tpm2_flush_context_response(frame: &[u8]) -> Result<(), PresignError> {
+    let hdr = Tpm2Header::parse_exact_frame(frame)?;
+    if hdr.code != TPM_RC_SUCCESS {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "TPM2_FlushContext failed with response code 0x{:08x}",
+            hdr.code
+        )));
+    }
+    if hdr.tag != TPM_ST_NO_SESSIONS {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "TPM2_FlushContext unexpected response tag 0x{:04x} (expected TPM_ST_NO_SESSIONS)",
+            hdr.tag
+        )));
+    }
+    if hdr.size as usize != TPM2_HEADER_BYTES {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "TPM2_FlushContext unexpected response size {} (expected {TPM2_HEADER_BYTES})",
+            hdr.size
+        )));
+    }
+    Ok(())
 }
 
 /// TCG Part 2 §10.11.1 `TPMS_CLOCK_INFO`.
@@ -952,12 +1260,12 @@ pub struct Tpm2QuoteResponse {
     pub signature_s: [u8; 32],
 }
 
-pub fn build_tpm2_quote_command(
+pub fn build_tpm2_quote_command_for_handle(
     sign_handle: u32,
     extra_data: &[u8],
     selection: PcrSelectionSha256,
 ) -> Result<Vec<u8>, PresignError> {
-    validate_persistent_handle(sign_handle)?;
+    validate_sign_handle(sign_handle)?;
     if extra_data.is_empty() || extra_data.len() > MAX_TPM2B_EXTRA_DATA_BYTES {
         return Err(PresignError::InvalidField(format!(
             "TPM2_Quote extraData must be 1..={MAX_TPM2B_EXTRA_DATA_BYTES} bytes"
@@ -970,7 +1278,7 @@ pub fn build_tpm2_quote_command(
     body.extend_from_slice(&9u32.to_be_bytes());
     body.extend_from_slice(&TPM_RS_PW.to_be_bytes());
     body.extend_from_slice(&0u16.to_be_bytes()); // nonceCaller
-    body.push(0x01); // continueSession
+    body.push(0x00); // sessionAttributes (PW session)
     body.extend_from_slice(&0u16.to_be_bytes()); // hmac
                                                  // Parameters area: qualifyingData, inScheme=ECDSA(SHA256), PCRselect
     push_tpm2b(
@@ -983,6 +1291,15 @@ pub fn build_tpm2_quote_command(
     body.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
     selection.write_tpml(&mut body);
     finalize_tpm2_frame(TPM_ST_SESSIONS, TPM2_CC_QUOTE, &body)
+}
+
+pub fn build_tpm2_quote_command(
+    sign_handle: u32,
+    extra_data: &[u8],
+    selection: PcrSelectionSha256,
+) -> Result<Vec<u8>, PresignError> {
+    validate_persistent_handle(sign_handle)?;
+    build_tpm2_quote_command_for_handle(sign_handle, extra_data, selection)
 }
 
 pub fn parse_tpm2_quote_response(frame: &[u8]) -> Result<Tpm2QuoteResponse, PresignError> {
@@ -1027,19 +1344,9 @@ pub fn parse_tpm2_quote_response(frame: &[u8]) -> Result<Tpm2QuoteResponse, Pres
             "unsupported TPM2_Quote signature hash 0x{sig_hash:04x} (expected TPM_ALG_SHA256)"
         )));
     }
-    let r_raw = pcur.read_tpm2b(32, "signatureR")?;
-    let s_raw = pcur.read_tpm2b(32, "signatureS")?;
-    if r_raw.len() != 32 || s_raw.len() != 32 {
-        return Err(PresignError::AttestationPolicyViolation(
-            "TPM2_Quote P-256 ECDSA signature (r, s) must each be 32 bytes".to_owned(),
-        ));
-    }
+    let signature_r = decode_tpm2_be_scalar_32(pcur.read_tpm2b(32, "signatureR")?, "signatureR")?;
+    let signature_s = decode_tpm2_be_scalar_32(pcur.read_tpm2b(32, "signatureS")?, "signatureS")?;
     pcur.finish_empty("TPM2_Quote parameters")?;
-
-    let mut signature_r = [0u8; 32];
-    let mut signature_s = [0u8; 32];
-    signature_r.copy_from_slice(r_raw);
-    signature_s.copy_from_slice(s_raw);
 
     Ok(Tpm2QuoteResponse {
         tpms_attest_bytes,
@@ -1444,6 +1751,12 @@ pub fn tpm2_get_capability(
     let cmd = build_tpm2_get_capability_command(capability, property, property_count)?;
     let resp = transport.transmit(&cmd)?;
     let parsed = parse_tpm2_get_capability_response(&resp)?;
+    if parsed.capability != capability {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "TPM2_GetCapability response capability 0x{:08x} does not match requested 0x{capability:08x}",
+            parsed.capability
+        )));
+    }
     Ok((transport.evidence_tier(), parsed))
 }
 
@@ -1474,13 +1787,13 @@ pub fn tpm2_read_public(
     Ok((transport.evidence_tier(), parsed))
 }
 
-pub fn tpm2_quote(
+pub fn tpm2_quote_for_handle(
     transport: &mut dyn Tpm2Transport,
     sign_handle: u32,
     extra_data: &[u8; 32],
     selection: PcrSelectionSha256,
 ) -> Result<(EvidenceTier, Tpm2QuoteResponse), PresignError> {
-    let cmd = build_tpm2_quote_command(sign_handle, extra_data, selection)?;
+    let cmd = build_tpm2_quote_command_for_handle(sign_handle, extra_data, selection)?;
     let resp = transport.transmit(&cmd)?;
     let parsed = parse_tpm2_quote_response(&resp)?;
     if parsed.attest.quote_info.pcr_select != selection {
@@ -1496,6 +1809,316 @@ pub fn tpm2_quote(
         ));
     }
     Ok((transport.evidence_tier(), parsed))
+}
+
+pub fn tpm2_quote(
+    transport: &mut dyn Tpm2Transport,
+    sign_handle: u32,
+    extra_data: &[u8; 32],
+    selection: PcrSelectionSha256,
+) -> Result<(EvidenceTier, Tpm2QuoteResponse), PresignError> {
+    validate_persistent_handle(sign_handle)?;
+    tpm2_quote_for_handle(transport, sign_handle, extra_data, selection)
+}
+
+pub fn tpm2_create_primary_p256_ak(
+    transport: &mut dyn Tpm2Transport,
+    hierarchy: Tpm2TransientHierarchy,
+) -> Result<(EvidenceTier, Tpm2CreatePrimaryResponse), PresignError> {
+    let cmd = build_tpm2_create_primary_p256_ak_command(hierarchy.handle())?;
+    let resp = transport.transmit(&cmd)?;
+    let parsed = match parse_tpm2_create_primary_response(&resp) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            if let Ok(hdr) = Tpm2Header::parse_exact_frame(&resp) {
+                if hdr.code == TPM_RC_SUCCESS && hdr.tag == TPM_ST_SESSIONS && resp.len() >= 14 {
+                    let h = u32::from_be_bytes([resp[10], resp[11], resp[12], resp[13]]);
+                    if validate_transient_handle(h).is_ok() {
+                        let _ = tpm2_flush_context(transport, h);
+                    }
+                }
+            }
+            return Err(e);
+        }
+    };
+    if parsed.creation_ticket_hierarchy != hierarchy.handle() {
+        let _ = tpm2_flush_context(transport, parsed.transient_handle);
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "TPM2_CreatePrimary creationTicket hierarchy 0x{:08x} does not match requested 0x{:08x}",
+            parsed.creation_ticket_hierarchy,
+            hierarchy.handle()
+        )));
+    }
+    Ok((transport.evidence_tier(), parsed))
+}
+
+pub fn tpm2_flush_context(
+    transport: &mut dyn Tpm2Transport,
+    transient_handle: u32,
+) -> Result<EvidenceTier, PresignError> {
+    let cmd = build_tpm2_flush_context_command(transient_handle)?;
+    let resp = transport.transmit(&cmd)?;
+    parse_tpm2_flush_context_response(&resp)?;
+    Ok(transport.evidence_tier())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tpm2TransientQuoteResult {
+    pub evidence_tier: EvidenceTier,
+    pub hierarchy: Tpm2TransientHierarchy,
+    pub capability: Tpm2CapabilityProbeReport,
+    pub pcr_update_counter: u32,
+    pub pcr_indices: Vec<u8>,
+    pub pcr_values_sha256: Vec<String>,
+    pub expected_pcr_digest_sha256: String,
+    pub extra_data_hex: String,
+    pub transient_handle_hex: String,
+    pub ak_object_attributes_hex: String,
+    pub ak_public_key_sec1_hex: String,
+    pub ak_name_hex: String,
+    pub signature_normalized_low_s: bool,
+    pub transient_handle_flushed: bool,
+    pub nv_written: bool,
+    pub residual_handles: u32,
+    pub pcr_tamper_rejected: bool,
+    pub verification: Tpm2QuoteVerificationReport,
+    pub attestation: Tpm2QuoteAttestationFileV1,
+    pub public_key: Tpm2PublicKeyFileV1,
+}
+
+struct TransientHandleGuard<'a> {
+    transport: &'a mut dyn Tpm2Transport,
+    handle: Option<u32>,
+}
+
+impl<'a> TransientHandleGuard<'a> {
+    fn new(transport: &'a mut dyn Tpm2Transport, handle: u32) -> Self {
+        Self {
+            transport,
+            handle: Some(handle),
+        }
+    }
+
+    fn flush(mut self) -> Result<(), PresignError> {
+        if let Some(h) = self.handle.take() {
+            tpm2_flush_context(self.transport, h)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TransientHandleGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            let _ = tpm2_flush_context(self.transport, h);
+        }
+    }
+}
+
+/// Execute an NV-safe transient-handle TPM 2.0 Quote attestation lifecycle with RAII cleanup:
+/// 1. Query capabilities (`TPM2_GetCapability`)
+/// 2. Read SHA-256 PCR values (`TPM2_PCR_Read`, chunked at <= 8 PCRs per call for hardware compatibility)
+///    and compute expected `pcr_digest = SHA-256(concat(pcr_values))`
+/// 3. Create transient restricted P-256 signing AK (`TPM2_CreatePrimary`)
+/// 4. Execute `TPM2_Quote` using the transient handle
+/// 5. Unconditionally execute `TPM2_FlushContext(transient_handle)` before returning (whether Quote succeeded or failed)
+/// 6. Normalize hardware ECDSA high-S if needed, verify via `verify_tpm2_quote_attestation`,
+///    and self-test that a 1-bit flip in `expected_pcr_digest` is rejected.
+pub fn execute_transient_attestation_quote(
+    transport: &mut dyn Tpm2Transport,
+    hierarchy: Tpm2TransientHierarchy,
+    extra_data: &[u8; 32],
+    selection: PcrSelectionSha256,
+) -> Result<Tpm2TransientQuoteResult, PresignError> {
+    let _ = PcrSelectionSha256::from_mask(selection.mask())?;
+    let evidence_tier = transport.evidence_tier();
+
+    // 1. Capabilities
+    let capability = probe_capabilities_on_transport(transport)?;
+    if capability.sha256_pcr_bank_present == Some(false) {
+        return Err(PresignError::AttestationPolicyViolation(
+            "TPM2 device reports no active SHA-256 PCR bank".to_owned(),
+        ));
+    }
+
+    // 2. Read selected SHA-256 PCR values (<= 8 per TPM2_PCR_Read call per TCG Part 3)
+    let indices = selection.selected_indices();
+    let mut pcr_update_counter: Option<u32> = None;
+    let mut pcr_digests: Vec<[u8; 32]> = Vec::with_capacity(indices.len());
+    for chunk in indices.chunks(8) {
+        let chunk_sel = PcrSelectionSha256::from_pcr_indices(chunk)?;
+        let (_, pcr_resp) = tpm2_pcr_read(transport, chunk_sel)?;
+        match pcr_update_counter {
+            None => pcr_update_counter = Some(pcr_resp.pcr_update_counter),
+            Some(prev) if prev == pcr_resp.pcr_update_counter => {}
+            Some(prev) => {
+                return Err(PresignError::AttestationPolicyViolation(format!(
+                    "TPM2 PCR update counter changed mid-read ({prev} -> {})",
+                    pcr_resp.pcr_update_counter
+                )));
+            }
+        }
+        pcr_digests.extend(pcr_resp.digests);
+    }
+    let pcr_update_counter = pcr_update_counter.unwrap_or(0);
+    let mut composite_hasher = Sha256::new();
+    for digest in &pcr_digests {
+        composite_hasher.update(digest);
+    }
+    let expected_pcr_digest: [u8; 32] = composite_hasher.finalize().into();
+
+    // 3. Create transient P-256 restricted signing AK
+    let (_, created) = tpm2_create_primary_p256_ak(transport, hierarchy)?;
+    let transient_handle = created.transient_handle;
+
+    // 4 & 5. Quote under RAII guard and unconditionally FlushContext before returning
+    let (quote_res, flush_res) = {
+        let guard = TransientHandleGuard::new(transport, transient_handle);
+        let q = tpm2_quote_for_handle(guard.transport, transient_handle, extra_data, selection);
+        let f = guard.flush();
+        (q, f)
+    };
+
+    let quote_resp = match (quote_res, flush_res) {
+        (Ok((_, q)), Ok(())) => q,
+        (Err(q_err), Ok(())) => return Err(q_err),
+        (Ok(_), Err(f_err)) => {
+            return Err(PresignError::AttestationPolicyViolation(format!(
+                "TPM2_FlushContext failed after transient Quote for handle 0x{transient_handle:08x}: {f_err}"
+            )));
+        }
+        (Err(q_err), Err(f_err)) => {
+            return Err(PresignError::AttestationPolicyViolation(format!(
+                "TPM2 transient Quote failed ({q_err}) AND TPM2_FlushContext failed ({f_err})"
+            )));
+        }
+    };
+
+    // 5b. Query TPM_CAP_HANDLES (TPM_HT_TRANSIENT_MIN) to verify our handle is flushed
+    //     and measure the actual residual transient handle count on the transport.
+    let (_, handles_resp) =
+        tpm2_get_capability(transport, TPM_CAP_HANDLES, TPM_HT_TRANSIENT_MIN, 16)?;
+    if handles_resp.more_data {
+        return Err(PresignError::AttestationPolicyViolation(
+            "TPM2_GetCapability(TPM_CAP_HANDLES) returned truncated handle list (moreData=true)"
+                .to_owned(),
+        ));
+    }
+    let active_handles = match handles_resp.data {
+        Tpm2CapabilityData::Handles(handles) => handles,
+        _ => {
+            return Err(PresignError::AttestationPolicyViolation(
+                "TPM2_GetCapability(TPM_CAP_HANDLES) returned non-handle capability data"
+                    .to_owned(),
+            ));
+        }
+    };
+    if active_handles.contains(&transient_handle) {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "TPM2 transient handle 0x{transient_handle:08x} still present in TPM_CAP_HANDLES after FlushContext"
+        )));
+    }
+    let residual_handles = u32::try_from(active_handles.len()).map_err(|_| {
+        PresignError::AttestationPolicyViolation(
+            "TPM_CAP_HANDLES residual handle count overflow".to_owned(),
+        )
+    })?;
+
+    // 6. Normalize raw hardware high-S if needed, verify Quote fail-closed, and run 1-bit PCR tamper self-test
+    let raw_sig = P256Signature::from_scalars(quote_resp.signature_r, quote_resp.signature_s)
+        .map_err(|e| {
+            PresignError::AttestationPolicyViolation(format!(
+                "invalid P-256 ECDSA (r, s) scalars in transient TPM2 Quote: {e}"
+            ))
+        })?;
+    let normalized_sig = raw_sig.normalize_s();
+    let signature_normalized_low_s = !ct_eq_slice(
+        raw_sig.to_bytes().as_slice(),
+        normalized_sig.to_bytes().as_slice(),
+    );
+    let norm_bytes = normalized_sig.to_bytes();
+    let mut sig_r = [0u8; 32];
+    let mut sig_s = [0u8; 32];
+    sig_r.copy_from_slice(&norm_bytes[0..32]);
+    sig_s.copy_from_slice(&norm_bytes[32..64]);
+
+    let verification = verify_tpm2_quote_attestation(
+        &quote_resp.tpms_attest_bytes,
+        &sig_r,
+        &sig_s,
+        &created.public_key_sec1,
+        extra_data,
+        &expected_pcr_digest,
+        selection,
+        evidence_tier,
+    )?;
+
+    let mut tampered_pcr_digest = expected_pcr_digest;
+    tampered_pcr_digest[0] ^= 0x01;
+    let pcr_tamper_rejected = verify_tpm2_quote_attestation(
+        &quote_resp.tpms_attest_bytes,
+        &sig_r,
+        &sig_s,
+        &created.public_key_sec1,
+        extra_data,
+        &tampered_pcr_digest,
+        selection,
+        evidence_tier,
+    )
+    .is_err();
+    if !pcr_tamper_rejected {
+        return Err(PresignError::AttestationPolicyViolation(
+            "TPM2 transient quote 1-bit PCR tamper self-test unexpectedly succeeded".to_owned(),
+        ));
+    }
+
+    let ak_fp = encode_hex(&sha256_bytes(&created.public_key_sec1));
+    let key_id = format!("tpm2-transient-{}-{}", hierarchy.as_str(), &ak_fp[..16]);
+    let device_id = format!("tpm2-{}", evidence_tier.as_str().replace('_', "-"));
+    let expected_pcr_digest_sha256 = encode_hex(&expected_pcr_digest);
+    let ak_public_key_sec1_hex = encode_hex(&created.public_key_sec1);
+
+    let attestation = Tpm2QuoteAttestationFileV1 {
+        schema: TPM2_QUOTE_ATTESTATION_SCHEMA_V1.to_owned(),
+        evidence_tier,
+        key_id: Some(key_id.clone()),
+        device_id: Some(device_id.clone()),
+        tpms_attest_hex: encode_hex(&quote_resp.tpms_attest_bytes),
+        signature_r_hex: encode_hex(&sig_r),
+        signature_s_hex: encode_hex(&sig_s),
+    };
+    let public_key = Tpm2PublicKeyFileV1 {
+        schema: TPM2_PUBLIC_KEY_SCHEMA_V1.to_owned(),
+        key_id,
+        device_id,
+        provisioned_evidence_tier: evidence_tier,
+        ak_public_key_sec1_hex: ak_public_key_sec1_hex.clone(),
+        persistent_handle: None,
+        expected_pcr_digest_sha256: Some(expected_pcr_digest_sha256.clone()),
+    };
+
+    Ok(Tpm2TransientQuoteResult {
+        evidence_tier,
+        hierarchy,
+        capability,
+        pcr_update_counter,
+        pcr_indices: indices,
+        pcr_values_sha256: pcr_digests.iter().map(|d| encode_hex(d)).collect(),
+        expected_pcr_digest_sha256,
+        extra_data_hex: encode_hex(extra_data),
+        transient_handle_hex: format!("0x{transient_handle:08x}"),
+        ak_object_attributes_hex: format!("0x{:08x}", created.object_attributes),
+        ak_public_key_sec1_hex,
+        ak_name_hex: encode_hex(&created.name),
+        signature_normalized_low_s,
+        transient_handle_flushed: true,
+        nv_written: false,
+        residual_handles,
+        pcr_tamper_rejected,
+        verification,
+        attestation,
+        public_key,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1578,13 +2201,15 @@ impl ReadOnlyDeviceTpm2Probe {
         }
         let mut cur = Tpm2Cursor::new(&command[TPM2_HEADER_BYTES..]);
         let cap = cur.read_u32()?;
-        let _prop = cur.read_u32()?;
+        let prop = cur.read_u32()?;
         let count = cur.read_u32()?;
         cur.finish_empty("TPM2_GetCapability command")?;
-        if (cap != TPM_CAP_TPM_PROPERTIES && cap != TPM_CAP_PCRS)
-            || count == 0
-            || count > MAX_CAPABILITY_PROPERTIES
-        {
+        let cap_allowed = match cap {
+            TPM_CAP_TPM_PROPERTIES | TPM_CAP_PCRS => true,
+            TPM_CAP_HANDLES => prop == TPM_HT_TRANSIENT_MIN,
+            _ => false,
+        };
+        if !cap_allowed || count == 0 || count > MAX_CAPABILITY_PROPERTIES {
             return Err(PresignError::AttestationPolicyViolation(
                 "ReadOnlyDeviceTpm2Probe rejected unsupported GetCapability parameters".to_owned(),
             ));
@@ -1748,6 +2373,241 @@ impl Tpm2Transport for ReadOnlyDeviceTpm2Probe {
         {
             Err(PresignError::UnsafeTarget(format!(
                 "physical /dev/tpmrm0 capability probe is only supported on Linux (current OS: {})",
+                std::env::consts::OS
+            )))
+        }
+    }
+}
+
+/// NV-safe pure-Rust TPM 2.0 resource-manager transport for `/dev/tpmrm[0-9]+`
+/// (`EvidenceTier::Tier1PhysicalHardware`, `#![forbid(unsafe_code)]`).
+///
+/// Safety invariants:
+/// - Enforces `is_nv_safe_tpm2_command` BEFORE touching the filesystem or device fd,
+///   permitting ONLY `GetCapability`, `PCR_Read`, `ReadPublic`, `CreatePrimary`, `Quote`,
+///   and `FlushContext`.
+/// - Restricts `CreatePrimary` to `TPM_RH_NULL` or `TPM_RH_OWNER` and `FlushContext` strictly
+///   to transient handles (`0x8000_0000..=0x80FF_FFFF`).
+/// - Refuses symlinks and non-`/dev/tpmrm[0-9]+` paths, opening Linux char devices with `O_NOFOLLOW`.
+/// - Keeps a single `/dev/tpmrm*` file descriptor open across commands on this transport instance
+///   so transient objects remain resident in the kernel resource manager until `TPM2_FlushContext`,
+///   and automatically flushes any remaining kernel-managed transient objects when dropped.
+#[derive(Debug)]
+pub struct NvSafeDeviceTpm2Transport {
+    device_path: PathBuf,
+    #[cfg(target_os = "linux")]
+    file: Option<fs::File>,
+}
+
+impl Default for NvSafeDeviceTpm2Transport {
+    fn default() -> Self {
+        Self {
+            device_path: PathBuf::from(DEFAULT_TPMRM_DEVICE_PATH),
+            #[cfg(target_os = "linux")]
+            file: None,
+        }
+    }
+}
+
+impl NvSafeDeviceTpm2Transport {
+    pub fn new(device_path: impl Into<PathBuf>) -> Result<Self, PresignError> {
+        let device_path = device_path.into();
+        ReadOnlyDeviceTpm2Probe::validate_tpmrm_device_path(&device_path)?;
+        Ok(Self {
+            device_path,
+            #[cfg(target_os = "linux")]
+            file: None,
+        })
+    }
+
+    pub fn device_path(&self) -> &Path {
+        &self.device_path
+    }
+
+    pub fn validate_nv_safe_command(command: &[u8]) -> Result<(), PresignError> {
+        let hdr = Tpm2Header::parse_exact_frame(command)?;
+        if !is_nv_safe_tpm2_command(hdr.code) {
+            return Err(PresignError::AttestationPolicyViolation(format!(
+                "NvSafeDeviceTpm2Transport strictly forbids command 0x{:08x} (only NV-safe allowlisted TPM2 commands are permitted)",
+                hdr.code
+            )));
+        }
+        let mut cur = Tpm2Cursor::new(&command[TPM2_HEADER_BYTES..]);
+        match hdr.code {
+            TPM2_CC_GET_CAPABILITY => {
+                ReadOnlyDeviceTpm2Probe::validate_read_only_getcap_command(command)?;
+            }
+            TPM2_CC_PCR_READ => {
+                if hdr.tag != TPM_ST_NO_SESSIONS {
+                    return Err(PresignError::AttestationPolicyViolation(
+                        "NvSafeDeviceTpm2Transport requires TPM_ST_NO_SESSIONS for TPM2_PCR_Read"
+                            .to_owned(),
+                    ));
+                }
+                let _ = PcrSelectionSha256::parse_tpml(&mut cur)?;
+                cur.finish_empty("TPM2_PCR_Read command")?;
+            }
+            TPM2_CC_READ_PUBLIC => {
+                if hdr.tag != TPM_ST_NO_SESSIONS || hdr.size != 14 {
+                    return Err(PresignError::AttestationPolicyViolation(
+                        "NvSafeDeviceTpm2Transport requires 14-byte TPM_ST_NO_SESSIONS frame for TPM2_ReadPublic"
+                            .to_owned(),
+                    ));
+                }
+                let handle = cur.read_u32()?;
+                validate_sign_handle(handle)?;
+                cur.finish_empty("TPM2_ReadPublic command")?;
+            }
+            TPM2_CC_CREATE_PRIMARY => {
+                if hdr.tag != TPM_ST_SESSIONS {
+                    return Err(PresignError::AttestationPolicyViolation(
+                        "NvSafeDeviceTpm2Transport requires TPM_ST_SESSIONS for TPM2_CreatePrimary"
+                            .to_owned(),
+                    ));
+                }
+                let hierarchy = cur.read_u32()?;
+                validate_transient_primary_hierarchy(hierarchy)?;
+            }
+            TPM2_CC_QUOTE => {
+                if hdr.tag != TPM_ST_SESSIONS {
+                    return Err(PresignError::AttestationPolicyViolation(
+                        "NvSafeDeviceTpm2Transport requires TPM_ST_SESSIONS for TPM2_Quote"
+                            .to_owned(),
+                    ));
+                }
+                let sign_handle = cur.read_u32()?;
+                validate_sign_handle(sign_handle)?;
+            }
+            TPM2_CC_FLUSH_CONTEXT => {
+                if hdr.tag != TPM_ST_NO_SESSIONS || hdr.size != 14 {
+                    return Err(PresignError::AttestationPolicyViolation(
+                        "NvSafeDeviceTpm2Transport requires 14-byte TPM_ST_NO_SESSIONS frame for TPM2_FlushContext"
+                            .to_owned(),
+                    ));
+                }
+                let flush_handle = cur.read_u32()?;
+                validate_transient_handle(flush_handle)?;
+                cur.finish_empty("TPM2_FlushContext command")?;
+            }
+            _ => unreachable!("guarded by is_nv_safe_tpm2_command"),
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ensure_open(&mut self) -> Result<&mut fs::File, PresignError> {
+        use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        if self.file.is_none() {
+            let meta = fs::symlink_metadata(&self.device_path).map_err(|e| {
+                PresignError::UnsafeTarget(format!(
+                    "TPM2 device {} absent or inaccessible: {e}",
+                    self.device_path.display()
+                ))
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(PresignError::UnsafeTarget(format!(
+                    "refusing symlink TPM2 device path: {}",
+                    self.device_path.display()
+                )));
+            }
+            if !meta.file_type().is_char_device() {
+                return Err(PresignError::UnsafeTarget(format!(
+                    "TPM2 device path is not a character device: {}",
+                    self.device_path.display()
+                )));
+            }
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&self.device_path)
+                .map_err(|e| {
+                    PresignError::UnsafeTarget(format!(
+                        "cannot open TPM2 character device {} for NV-safe session: {e}",
+                        self.device_path.display()
+                    ))
+                })?;
+            let fmeta = file.metadata()?;
+            if !fmeta.file_type().is_char_device() {
+                return Err(PresignError::UnsafeTarget(
+                    "opened TPM2 descriptor is not a character device".to_owned(),
+                ));
+            }
+            self.file = Some(file);
+        }
+        Ok(self.file.as_mut().expect("opened TPM2 file handle"))
+    }
+}
+
+impl Tpm2Transport for NvSafeDeviceTpm2Transport {
+    fn evidence_tier(&self) -> EvidenceTier {
+        EvidenceTier::Tier1PhysicalHardware
+    }
+
+    fn transmit(&mut self, command: &[u8]) -> Result<Vec<u8>, PresignError> {
+        Self::validate_nv_safe_command(command)?;
+        ReadOnlyDeviceTpm2Probe::validate_tpmrm_device_path(&self.device_path)?;
+
+        #[cfg(target_os = "linux")]
+        {
+            let device_display = self.device_path.display().to_string();
+            let result = (|| -> Result<Vec<u8>, PresignError> {
+                let file = self.ensure_open()?;
+                file.write_all(command)?;
+                let mut resp = vec![0u8; MAX_TPM2_FRAME_BYTES];
+                let n = loop {
+                    match file.read(&mut resp) {
+                        Ok(n) => break n,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(PresignError::Io(e)),
+                    }
+                };
+                if n < TPM2_HEADER_BYTES {
+                    return Err(PresignError::AttestationPolicyViolation(format!(
+                        "short TPM2 response from {device_display}: {n} bytes"
+                    )));
+                }
+                let hdr = Tpm2Header::parse_prefix(&resp[..n])?;
+                let expected_len = hdr.size as usize;
+                let mut total_read = n;
+                while total_read < expected_len {
+                    match file.read(&mut resp[total_read..expected_len]) {
+                        Ok(0) => {
+                            return Err(PresignError::AttestationPolicyViolation(format!(
+                                "truncated TPM2 response from {device_display}: read {total_read} of {expected_len} bytes"
+                            )));
+                        }
+                        Ok(more) => total_read += more,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(PresignError::Io(e)),
+                    }
+                }
+                resp.truncate(total_read);
+                let _ = Tpm2Header::parse_exact_frame(&resp)?;
+                Ok(resp)
+            })();
+            if matches!(result, Err(PresignError::Io(_))) {
+                self.file = None;
+            }
+            result
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let meta = fs::symlink_metadata(&self.device_path).map_err(|e| {
+                PresignError::UnsafeTarget(format!(
+                    "TPM2 device {} absent or inaccessible: {e}",
+                    self.device_path.display()
+                ))
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(PresignError::UnsafeTarget(format!(
+                    "refusing symlink TPM2 device path: {}",
+                    self.device_path.display()
+                )));
+            }
+            Err(PresignError::UnsafeTarget(format!(
+                "physical /dev/tpmrm0 NV-safe transport is only supported on Linux (current OS: {})",
                 std::env::consts::OS
             )))
         }
@@ -1961,12 +2821,21 @@ fn derive_tpm2_ref_p256_key(seed: &[u8; 32]) -> Result<P256SigningKey, PresignEr
     ))
 }
 
+struct TransientAkEntry {
+    signing_key: P256SigningKey,
+    object_attributes: u32,
+    qualified_name: Vec<u8>,
+}
+
 /// Deterministic pure-Rust TPM 2.0 protocol reference device (`EvidenceTier::Tier3SoftwareReference`).
-/// Processes authentic TCG TPM 2.0 wire frames (`GetCapability`, `PCR_Read`, `ReadPublic`, `Quote`)
-/// and produces authentic `TPMS_ATTEST` + P-256 low-S ECDSA quotes.
+/// Processes authentic TCG TPM 2.0 wire frames (`GetCapability`, `PCR_Read`, `ReadPublic`,
+/// `CreatePrimary`, `Quote`, `FlushContext`) and produces authentic `TPMS_ATTEST` + P-256 low-S ECDSA quotes.
 pub struct SoftwareTpm2ReferenceDevice {
     ak_handle: u32,
     ak_signing_key: P256SigningKey,
+    transient_seed: [u8; 32],
+    next_transient_handle: u32,
+    transient_handles: BTreeMap<u32, TransientAkEntry>,
     pcrs: [[u8; 32]; TPM2_PCR_COUNT],
     pcr_update_counter: u32,
     clock_ms: u64,
@@ -1983,9 +2852,16 @@ impl SoftwareTpm2ReferenceDevice {
     ) -> Result<Self, PresignError> {
         validate_persistent_handle(ak_handle)?;
         let ak_signing_key = derive_tpm2_ref_p256_key(&seed)?;
+        let mut t_hasher = Sha256::new();
+        t_hasher.update(b"VEIL_SW_TPM2_TRANSIENT_SEED_V1\0");
+        t_hasher.update(seed);
+        let transient_seed: [u8; 32] = t_hasher.finalize().into();
         Ok(Self {
             ak_handle,
             ak_signing_key,
+            transient_seed,
+            next_transient_handle: TPM_HT_TRANSIENT_MIN + 1,
+            transient_handles: BTreeMap::new(),
             pcrs,
             pcr_update_counter: 1,
             clock_ms: 1_800_000_000_000,
@@ -1993,6 +2869,10 @@ impl SoftwareTpm2ReferenceDevice {
             restart_count: 0,
             firmware_version: 0x0002_0000_003F_0001,
         })
+    }
+
+    pub fn active_transient_handle_count(&self) -> usize {
+        self.transient_handles.len()
     }
 
     pub fn persistent_ak_handle(&self) -> u32 {
@@ -2088,10 +2968,29 @@ impl SoftwareTpm2ReferenceDevice {
         }
 
         let mut body = Vec::with_capacity(64);
-        body.push(0u8); // moreData = NO
-        body.extend_from_slice(&capability.to_be_bytes());
         match capability {
+            TPM_CAP_HANDLES => {
+                if !(TPM_HT_TRANSIENT_MIN..=TPM_HT_TRANSIENT_MAX).contains(&property) {
+                    return Ok(Self::build_error_response(TPM_RC_VALUE));
+                }
+                let matching: Vec<u32> = self
+                    .transient_handles
+                    .keys()
+                    .copied()
+                    .filter(|&h| h >= property)
+                    .collect();
+                let take_len = matching.len().min(property_count as usize);
+                let more_data = u8::from(matching.len() > take_len);
+                body.push(more_data);
+                body.extend_from_slice(&capability.to_be_bytes());
+                body.extend_from_slice(&(take_len as u32).to_be_bytes());
+                for h in &matching[..take_len] {
+                    body.extend_from_slice(&h.to_be_bytes());
+                }
+            }
             TPM_CAP_TPM_PROPERTIES => {
+                body.push(0u8); // moreData = NO
+                body.extend_from_slice(&capability.to_be_bytes());
                 let fw_hi = (self.firmware_version >> 32) as u32;
                 let fw_lo = (self.firmware_version & 0xFFFF_FFFF) as u32;
                 let all_props = [
@@ -2113,6 +3012,8 @@ impl SoftwareTpm2ReferenceDevice {
                 }
             }
             TPM_CAP_PCRS => {
+                body.push(0u8); // moreData = NO
+                body.extend_from_slice(&capability.to_be_bytes());
                 body.extend_from_slice(&1u32.to_be_bytes());
                 body.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
                 body.push(3u8);
@@ -2152,14 +3053,25 @@ impl SoftwareTpm2ReferenceDevice {
         let mut cur = Tpm2Cursor::new(payload);
         let handle = cur.read_u32()?;
         cur.finish_empty("TPM2_ReadPublic command")?;
-        if validate_persistent_handle(handle).is_err() || handle != self.ak_handle {
+        let (sec1, attrs, qn) = if handle == self.ak_handle {
+            (
+                self.ak_public_key_sec1(),
+                DEFAULT_TPM2_AK_OBJECT_ATTRIBUTES,
+                self.qualified_signer_name(),
+            )
+        } else if let Some(entry) = self.transient_handles.get(&handle) {
+            let point = entry.signing_key.verifying_key().to_sec1_point(false);
+            let sec1: [u8; 65] = point
+                .as_bytes()
+                .try_into()
+                .expect("uncompressed P-256 SEC1 point is 65 bytes");
+            (sec1, entry.object_attributes, entry.qualified_name.clone())
+        } else {
             return Ok(Self::build_error_response(TPM_RC_HANDLE));
-        }
+        };
 
-        let sec1 = self.ak_public_key_sec1();
-        let tpmt = serialize_p256_tpmt_public(&sec1, DEFAULT_TPM2_AK_OBJECT_ATTRIBUTES);
+        let tpmt = serialize_p256_tpmt_public(&sec1, attrs);
         let name = compute_tpm2_object_name(&tpmt);
-        let qn = self.qualified_signer_name();
 
         let mut body = Vec::with_capacity(tpmt.len() + name.len() + qn.len() + 6);
         push_tpm2b(&mut body, &tpmt, 512, "outPublic")?;
@@ -2168,13 +3080,191 @@ impl SoftwareTpm2ReferenceDevice {
         finalize_tpm2_frame(TPM_ST_NO_SESSIONS, TPM_RC_SUCCESS, &body)
     }
 
+    fn handle_create_primary(&mut self, tag: u16, payload: &[u8]) -> Result<Vec<u8>, PresignError> {
+        if tag != TPM_ST_SESSIONS {
+            return Ok(Self::build_error_response(TPM_RC_VALUE));
+        }
+        let mut cur = Tpm2Cursor::new(payload);
+        let primary_handle = cur.read_u32()?;
+        if validate_transient_primary_hierarchy(primary_handle).is_err() {
+            return Ok(Self::build_error_response(TPM_RC_HANDLE));
+        }
+
+        let auth_size = usize::try_from(cur.read_u32()?).map_err(|_| {
+            PresignError::AttestationPolicyViolation(
+                "TPM2_CreatePrimary authSize overflow".to_owned(),
+            )
+        })?;
+        let auth_bytes = cur.read_bytes(auth_size)?;
+        let mut acur = Tpm2Cursor::new(auth_bytes);
+        let session_handle = acur.read_u32()?;
+        if session_handle != TPM_RS_PW {
+            return Ok(Self::build_error_response(TPM_RC_HANDLE));
+        }
+        let _nonce_caller = acur.read_tpm2b(64, "nonceCaller")?;
+        let _session_attrs = acur.read_u8()?;
+        let _hmac = acur.read_tpm2b(64, "hmac")?;
+        acur.finish_empty("TPM2_CreatePrimary auth area")?;
+
+        // inSensitive (TPM2B_SENSITIVE_CREATE)
+        let in_sensitive = cur.read_tpm2b(128, "inSensitive")?;
+        let mut scur = Tpm2Cursor::new(in_sensitive);
+        let _user_auth = scur.read_tpm2b(64, "userAuth")?;
+        let _sens_data = scur.read_tpm2b(64, "data")?;
+        scur.finish_empty("TPMS_SENSITIVE_CREATE")?;
+
+        // inPublic (TPM2B_PUBLIC)
+        let in_public = cur.read_tpm2b(512, "inPublic")?;
+        let mut pcur = Tpm2Cursor::new(in_public);
+        let alg_type = pcur.read_u16()?;
+        let name_alg = pcur.read_u16()?;
+        let object_attributes = pcur.read_u32()?;
+        let _auth_policy = pcur.read_tpm2b(64, "authPolicy")?;
+        let symmetric = pcur.read_u16()?;
+        let scheme = pcur.read_u16()?;
+        let scheme_hash = pcur.read_u16()?;
+        let curve_id = pcur.read_u16()?;
+        let kdf = pcur.read_u16()?;
+        let _unique_x = pcur.read_tpm2b(32, "unique.x")?;
+        let _unique_y = pcur.read_tpm2b(32, "unique.y")?;
+        pcur.finish_empty("inPublic TPMT_PUBLIC")?;
+
+        if alg_type != TPM_ALG_ECC
+            || name_alg != TPM_ALG_SHA256
+            || (object_attributes & MANDATORY_TPM2_AK_OBJECT_ATTRIBUTES)
+                != MANDATORY_TPM2_AK_OBJECT_ATTRIBUTES
+            || (object_attributes & TPMA_OBJECT_DECRYPT) != 0
+            || symmetric != TPM_ALG_NULL
+            || scheme != TPM_ALG_ECDSA
+            || scheme_hash != TPM_ALG_SHA256
+            || curve_id != TPM_ECC_NIST_P256
+            || kdf != TPM_ALG_NULL
+        {
+            return Ok(Self::build_error_response(TPM_RC_VALUE));
+        }
+
+        // outsideInfo (TPM2B_DATA) and creationPCR (TPML_PCR_SELECTION)
+        let outside_info = cur.read_tpm2b(64, "outsideInfo")?;
+        let creation_pcr_count = cur.read_u32()?;
+        if creation_pcr_count != 0 {
+            return Ok(Self::build_error_response(TPM_RC_VALUE));
+        }
+        cur.finish_empty("TPM2_CreatePrimary command")?;
+
+        let handle = self.next_transient_handle;
+        if validate_transient_handle(handle).is_err() {
+            return Ok(Self::build_error_response(TPM_RC_HANDLE));
+        }
+        self.next_transient_handle = self.next_transient_handle.saturating_add(1);
+
+        let mut key_seed_hasher = Sha256::new();
+        key_seed_hasher.update(self.transient_seed);
+        key_seed_hasher.update(primary_handle.to_be_bytes());
+        key_seed_hasher.update(handle.to_be_bytes());
+        let derived_seed: [u8; 32] = key_seed_hasher.finalize().into();
+        let signing_key = derive_tpm2_ref_p256_key(&derived_seed)?;
+        let point = signing_key.verifying_key().to_sec1_point(false);
+        let sec1: [u8; 65] = point
+            .as_bytes()
+            .try_into()
+            .expect("uncompressed P-256 SEC1 point is 65 bytes");
+
+        let tpmt_public = serialize_p256_tpmt_public(&sec1, object_attributes);
+        let name = compute_tpm2_object_name(&tpmt_public);
+        let mut qn_hasher = Sha256::new();
+        qn_hasher.update(primary_handle.to_be_bytes());
+        qn_hasher.update(&name);
+        let qn_digest: [u8; 32] = qn_hasher.finalize().into();
+        let mut qualified_name = Vec::with_capacity(34);
+        qualified_name.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
+        qualified_name.extend_from_slice(&qn_digest);
+
+        self.transient_handles.insert(
+            handle,
+            TransientAkEntry {
+                signing_key,
+                object_attributes,
+                qualified_name,
+            },
+        );
+
+        // Minimal spec-compliant TPMS_CREATION_DATA
+        let mut creation_data = Vec::with_capacity(64);
+        creation_data.extend_from_slice(&0u32.to_be_bytes()); // pcrSelect (empty TPML)
+        push_tpm2b(&mut creation_data, &[0u8; 32], 32, "pcrDigest")?;
+        creation_data.push(0x01); // locality 0
+        creation_data.extend_from_slice(&TPM_ALG_NULL.to_be_bytes()); // parentNameAlg
+        creation_data.extend_from_slice(&4u16.to_be_bytes());
+        creation_data.extend_from_slice(&primary_handle.to_be_bytes()); // parentName
+        creation_data.extend_from_slice(&4u16.to_be_bytes());
+        creation_data.extend_from_slice(&primary_handle.to_be_bytes()); // parentQualifiedName
+        push_tpm2b(&mut creation_data, outside_info, 64, "outsideInfo")?;
+        let creation_hash = sha256_bytes(&creation_data);
+
+        let ticket_digest: Vec<u8> = if primary_handle == TPM_RH_NULL {
+            Vec::new()
+        } else {
+            let mut th = Sha256::new();
+            th.update(b"TPM_ST_CREATION\0");
+            th.update(primary_handle.to_be_bytes());
+            th.update(&name);
+            th.update(creation_hash);
+            th.finalize().to_vec()
+        };
+
+        let mut params = Vec::with_capacity(256);
+        push_tpm2b(&mut params, &tpmt_public, 512, "outPublic")?;
+        push_tpm2b(&mut params, &creation_data, 2048, "creationData")?;
+        push_tpm2b(&mut params, &creation_hash, 64, "creationHash")?;
+        // TPMT_TK_CREATION
+        params.extend_from_slice(&TPM_ST_CREATION.to_be_bytes());
+        params.extend_from_slice(&primary_handle.to_be_bytes());
+        push_tpm2b(&mut params, &ticket_digest, 64, "creationTicket.digest")?;
+        // name
+        push_tpm2b(&mut params, &name, MAX_TPM2B_NAME_BYTES, "name")?;
+
+        let param_size = u32::try_from(params.len()).map_err(|_| {
+            PresignError::InvalidField(
+                "TPM2_CreatePrimary response parameterSize overflow".to_owned(),
+            )
+        })?;
+        let mut body = Vec::with_capacity(4 + 4 + params.len() + 5);
+        body.extend_from_slice(&handle.to_be_bytes());
+        body.extend_from_slice(&param_size.to_be_bytes());
+        body.extend_from_slice(&params);
+        // Response auth session trailer (nonceTPM=0, attrs=0x01, hmac=0)
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.push(0x01);
+        body.extend_from_slice(&0u16.to_be_bytes());
+
+        finalize_tpm2_frame(TPM_ST_SESSIONS, TPM_RC_SUCCESS, &body)
+    }
+
+    fn handle_flush_context(&mut self, tag: u16, payload: &[u8]) -> Result<Vec<u8>, PresignError> {
+        if tag != TPM_ST_NO_SESSIONS {
+            return Ok(Self::build_error_response(TPM_RC_VALUE));
+        }
+        let mut cur = Tpm2Cursor::new(payload);
+        let flush_handle = cur.read_u32()?;
+        cur.finish_empty("TPM2_FlushContext command")?;
+        if validate_transient_handle(flush_handle).is_err() {
+            return Ok(Self::build_error_response(TPM_RC_HANDLE));
+        }
+        if self.transient_handles.remove(&flush_handle).is_none() {
+            return Ok(Self::build_error_response(TPM_RC_HANDLE));
+        }
+        finalize_tpm2_frame(TPM_ST_NO_SESSIONS, TPM_RC_SUCCESS, &[])
+    }
+
     fn handle_quote(&mut self, tag: u16, payload: &[u8]) -> Result<Vec<u8>, PresignError> {
         if tag != TPM_ST_SESSIONS {
             return Ok(Self::build_error_response(TPM_RC_VALUE));
         }
         let mut cur = Tpm2Cursor::new(payload);
         let sign_handle = cur.read_u32()?;
-        if validate_persistent_handle(sign_handle).is_err() || sign_handle != self.ak_handle {
+        let is_persistent_ak = sign_handle == self.ak_handle;
+        let has_transient_ak = self.transient_handles.contains_key(&sign_handle);
+        if validate_sign_handle(sign_handle).is_err() || (!is_persistent_ak && !has_transient_ak) {
             return Ok(Self::build_error_response(TPM_RC_HANDLE));
         }
 
@@ -2214,8 +3304,17 @@ impl SoftwareTpm2ReferenceDevice {
 
         self.clock_ms = self.clock_ms.saturating_add(1);
         let pcr_digest = self.pcr_digest(&selection);
+        let qualified_signer = if is_persistent_ak {
+            self.qualified_signer_name()
+        } else {
+            self.transient_handles
+                .get(&sign_handle)
+                .expect("verified transient handle exists")
+                .qualified_name
+                .clone()
+        };
         let attest = TpmsAttestQuote {
-            qualified_signer: self.qualified_signer_name(),
+            qualified_signer,
             extra_data,
             clock_info: TpmsClockInfo {
                 clock: self.clock_ms,
@@ -2230,7 +3329,16 @@ impl SoftwareTpm2ReferenceDevice {
             },
         };
         let attest_bytes = attest.to_bytes()?;
-        let raw_sig: P256Signature = self.ak_signing_key.sign(&attest_bytes);
+        let signing_key = if is_persistent_ak {
+            &self.ak_signing_key
+        } else {
+            &self
+                .transient_handles
+                .get(&sign_handle)
+                .expect("verified transient handle exists")
+                .signing_key
+        };
+        let raw_sig: P256Signature = signing_key.sign(&attest_bytes);
         let low_s_sig = raw_sig.normalize_s();
         let sig_bytes = low_s_sig.to_bytes();
 
@@ -2283,6 +3391,8 @@ impl Tpm2Transport for SoftwareTpm2ReferenceDevice {
                 }
                 self.handle_read_public(payload)
             }
+            TPM2_CC_CREATE_PRIMARY => self.handle_create_primary(hdr.tag, payload),
+            TPM2_CC_FLUSH_CONTEXT => self.handle_flush_context(hdr.tag, payload),
             TPM2_CC_QUOTE => self.handle_quote(hdr.tag, payload),
             _ => Ok(Self::build_error_response(TPM_RC_COMMAND_CODE)),
         }
@@ -2498,5 +3608,359 @@ mod tests {
         )
         .unwrap_err();
         assert!(wrong_idx_err.to_string().contains("PCR selection"));
+    }
+
+    #[test]
+    fn create_primary_rejects_creation_data_or_creation_hash_one_bit_flip() {
+        let mut dev = SoftwareTpm2ReferenceDevice::from_deterministic_seed(
+            [0x31; 32],
+            DEFAULT_TPM2_PERSISTENT_AK_HANDLE,
+            [[0x11; 32]; TPM2_PCR_COUNT],
+        )
+        .unwrap();
+        let cmd = build_tpm2_create_primary_p256_ak_command(TPM_RH_NULL).unwrap();
+        let resp = dev.transmit(&cmd).unwrap();
+        let parsed = parse_tpm2_create_primary_response(&resp).unwrap();
+        assert_eq!(parsed.creation_ticket_hierarchy, TPM_RH_NULL);
+
+        // Locate creationData and creationHash byte offsets inside the valid response frame:
+        // header (10) + handle (4) + paramSize (4) + outPublic (2 + outPublic.len) + creationData (2 + cd.len) + creationHash (2 + 32)
+        let out_pub_len = u16::from_be_bytes([resp[18], resp[19]]) as usize;
+        let cd_len_off = 20 + out_pub_len;
+        let cd_len = u16::from_be_bytes([resp[cd_len_off], resp[cd_len_off + 1]]) as usize;
+        assert!(
+            cd_len > 0,
+            "reference device must emit non-empty creationData"
+        );
+        let cd_body_off = cd_len_off + 2;
+        let ch_len_off = cd_body_off + cd_len;
+        let ch_len = u16::from_be_bytes([resp[ch_len_off], resp[ch_len_off + 1]]) as usize;
+        assert_eq!(ch_len, TPM2_SHA256_DIGEST_BYTES);
+        let ch_body_off = ch_len_off + 2;
+
+        // Flip 1 bit in creationData -> must fail closed with AttestationPolicyViolation
+        let mut bad_cd_resp = resp.clone();
+        bad_cd_resp[cd_body_off] ^= 0x01;
+        let cd_err = parse_tpm2_create_primary_response(&bad_cd_resp).unwrap_err();
+        assert!(
+            matches!(cd_err, PresignError::AttestationPolicyViolation(_)),
+            "expected AttestationPolicyViolation for creationData flip, got {cd_err:?}"
+        );
+        assert!(cd_err.to_string().contains("creationHash"));
+
+        // Flip 1 bit in creationHash -> must fail closed with AttestationPolicyViolation
+        let mut bad_ch_resp = resp;
+        bad_ch_resp[ch_body_off] ^= 0x01;
+        let ch_err = parse_tpm2_create_primary_response(&bad_ch_resp).unwrap_err();
+        assert!(
+            matches!(ch_err, PresignError::AttestationPolicyViolation(_)),
+            "expected AttestationPolicyViolation for creationHash flip, got {ch_err:?}"
+        );
+        assert!(ch_err.to_string().contains("creationHash"));
+    }
+
+    #[test]
+    fn cap_handles_tracks_active_transient_handles_and_hierarchy_mismatch_flushes() {
+        let mut dev = SoftwareTpm2ReferenceDevice::from_deterministic_seed(
+            [0x44; 32],
+            DEFAULT_TPM2_PERSISTENT_AK_HANDLE,
+            [[0x22; 32]; TPM2_PCR_COUNT],
+        )
+        .unwrap();
+
+        // 1. Initially TPM_CAP_HANDLES reports 0 transient handles
+        let (_, cap0) =
+            tpm2_get_capability(&mut dev, TPM_CAP_HANDLES, TPM_HT_TRANSIENT_MIN, 16).unwrap();
+        assert_eq!(cap0.capability, TPM_CAP_HANDLES);
+        assert!(!cap0.more_data);
+        assert_eq!(cap0.data, Tpm2CapabilityData::Handles(vec![]));
+
+        // 2. While a transient handle is active, TPM_CAP_HANDLES reports 1 with exact handle
+        let (_, created) =
+            tpm2_create_primary_p256_ak(&mut dev, Tpm2TransientHierarchy::Null).unwrap();
+        let (_, cap1) =
+            tpm2_get_capability(&mut dev, TPM_CAP_HANDLES, TPM_HT_TRANSIENT_MIN, 16).unwrap();
+        assert_eq!(
+            cap1.data,
+            Tpm2CapabilityData::Handles(vec![created.transient_handle])
+        );
+
+        // 3. After TPM2_FlushContext, TPM_CAP_HANDLES reports 0
+        tpm2_flush_context(&mut dev, created.transient_handle).unwrap();
+        let (_, cap_after) =
+            tpm2_get_capability(&mut dev, TPM_CAP_HANDLES, TPM_HT_TRANSIENT_MIN, 16).unwrap();
+        assert_eq!(cap_after.data, Tpm2CapabilityData::Handles(vec![]));
+
+        // 4. ReadOnlyDeviceTpm2Probe & NvSafeDeviceTpm2Transport permit TPM_CAP_HANDLES
+        //    with TPM_HT_TRANSIENT_MIN and reject other handle ranges.
+        let allowed_cmd =
+            build_tpm2_get_capability_command(TPM_CAP_HANDLES, TPM_HT_TRANSIENT_MIN, 16).unwrap();
+        assert!(ReadOnlyDeviceTpm2Probe::validate_read_only_getcap_command(&allowed_cmd).is_ok());
+        assert!(NvSafeDeviceTpm2Transport::validate_nv_safe_command(&allowed_cmd).is_ok());
+
+        let forbidden_cmd =
+            build_tpm2_get_capability_command(TPM_CAP_HANDLES, TPM_HT_PERSISTENT_MIN, 16).unwrap();
+        assert!(
+            ReadOnlyDeviceTpm2Probe::validate_read_only_getcap_command(&forbidden_cmd).is_err()
+        );
+        assert!(NvSafeDeviceTpm2Transport::validate_nv_safe_command(&forbidden_cmd).is_err());
+
+        // 5. tpm2_create_primary_p256_ak immediately flushes transient handle on hierarchy mismatch
+        struct HierarchyMismatchTransport<'a> {
+            inner: &'a mut SoftwareTpm2ReferenceDevice,
+            flushed_handles: Vec<u32>,
+        }
+        impl Tpm2Transport for HierarchyMismatchTransport<'_> {
+            fn evidence_tier(&self) -> EvidenceTier {
+                self.inner.evidence_tier()
+            }
+            fn transmit(&mut self, command: &[u8]) -> Result<Vec<u8>, PresignError> {
+                let hdr = Tpm2Header::parse_exact_frame(command)?;
+                if hdr.code == TPM2_CC_CREATE_PRIMARY {
+                    // Substitute Owner hierarchy when caller requested Null so creationTicket
+                    // hierarchy mismatches while still loading a real transient handle in `inner`.
+                    let forged_cmd = build_tpm2_create_primary_p256_ak_command(TPM_RH_OWNER)?;
+                    return self.inner.transmit(&forged_cmd);
+                }
+                if hdr.code == TPM2_CC_FLUSH_CONTEXT {
+                    let h =
+                        u32::from_be_bytes([command[10], command[11], command[12], command[13]]);
+                    self.flushed_handles.push(h);
+                }
+                self.inner.transmit(command)
+            }
+        }
+        let mut mismatch_transport = HierarchyMismatchTransport {
+            inner: &mut dev,
+            flushed_handles: Vec::new(),
+        };
+        let err =
+            tpm2_create_primary_p256_ak(&mut mismatch_transport, Tpm2TransientHierarchy::Null)
+                .unwrap_err();
+        assert!(matches!(err, PresignError::AttestationPolicyViolation(_)));
+        assert!(err.to_string().contains("creationTicket hierarchy"));
+        assert_eq!(
+            mismatch_transport.flushed_handles.len(),
+            1,
+            "mismatched CreatePrimary must immediately flush its transient handle"
+        );
+        assert_eq!(dev.active_transient_handle_count(), 0);
+        let (_, cap_clean) =
+            tpm2_get_capability(&mut dev, TPM_CAP_HANDLES, TPM_HT_TRANSIENT_MIN, 16).unwrap();
+        assert_eq!(cap_clean.data, Tpm2CapabilityData::Handles(vec![]));
+
+        // 6. execute_transient_attestation_quote reports real residual_handles count from TPM_CAP_HANDLES
+        //    (e.g., 1 when an unrelated transient handle was already loaded, while still flushing ours).
+        let (_, preexisting) =
+            tpm2_create_primary_p256_ak(&mut dev, Tpm2TransientHierarchy::Owner).unwrap();
+        let extra = sha256_bytes(b"residual-handle-measurement");
+        let sel = PcrSelectionSha256::from_pcr_indices(&[0, 7]).unwrap();
+        let quote_res = execute_transient_attestation_quote(
+            &mut dev,
+            Tpm2TransientHierarchy::Null,
+            &extra,
+            sel,
+        )
+        .unwrap();
+        assert_eq!(quote_res.residual_handles, 1);
+        assert_ne!(
+            quote_res.transient_handle_hex,
+            format!("0x{:08x}", preexisting.transient_handle)
+        );
+        tpm2_flush_context(&mut dev, preexisting.transient_handle).unwrap();
+        assert_eq!(dev.active_transient_handle_count(), 0);
+
+        // 7. execute_transient_attestation_quote fails closed if TPM_CAP_HANDLES still reports
+        //    our created transient handle after FlushContext.
+        struct StickyHandleTransport<'a> {
+            inner: &'a mut SoftwareTpm2ReferenceDevice,
+            created_handle: Option<u32>,
+        }
+        impl Tpm2Transport for StickyHandleTransport<'_> {
+            fn evidence_tier(&self) -> EvidenceTier {
+                self.inner.evidence_tier()
+            }
+            fn transmit(&mut self, command: &[u8]) -> Result<Vec<u8>, PresignError> {
+                let hdr = Tpm2Header::parse_exact_frame(command)?;
+                let resp = self.inner.transmit(command)?;
+                if hdr.code == TPM2_CC_CREATE_PRIMARY {
+                    let parsed = parse_tpm2_create_primary_response(&resp)?;
+                    self.created_handle = Some(parsed.transient_handle);
+                    return Ok(resp);
+                }
+                if hdr.code == TPM2_CC_GET_CAPABILITY {
+                    let cap =
+                        u32::from_be_bytes([command[10], command[11], command[12], command[13]]);
+                    if cap == TPM_CAP_HANDLES {
+                        if let Some(h) = self.created_handle {
+                            let mut body = Vec::new();
+                            body.push(0u8);
+                            body.extend_from_slice(&TPM_CAP_HANDLES.to_be_bytes());
+                            body.extend_from_slice(&1u32.to_be_bytes());
+                            body.extend_from_slice(&h.to_be_bytes());
+                            return finalize_tpm2_frame(TPM_ST_NO_SESSIONS, TPM_RC_SUCCESS, &body);
+                        }
+                    }
+                }
+                Ok(resp)
+            }
+        }
+        let mut sticky = StickyHandleTransport {
+            inner: &mut dev,
+            created_handle: None,
+        };
+        let sticky_err = execute_transient_attestation_quote(
+            &mut sticky,
+            Tpm2TransientHierarchy::Null,
+            &extra,
+            sel,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            sticky_err,
+            PresignError::AttestationPolicyViolation(_)
+        ));
+        assert!(sticky_err.to_string().contains("still present"));
+    }
+
+    #[test]
+    fn create_primary_flushes_transient_handle_on_parse_validation_error() {
+        enum CorruptMode {
+            CreationHash,
+            NonRestrictedAttrs,
+        }
+
+        struct CorruptCreatePrimaryTransport {
+            inner: SoftwareTpm2ReferenceDevice,
+            mode: CorruptMode,
+            flushed_handles: Vec<u32>,
+        }
+
+        impl Tpm2Transport for CorruptCreatePrimaryTransport {
+            fn evidence_tier(&self) -> EvidenceTier {
+                self.inner.evidence_tier()
+            }
+
+            fn transmit(&mut self, command: &[u8]) -> Result<Vec<u8>, PresignError> {
+                let hdr = Tpm2Header::parse_exact_frame(command)?;
+                if hdr.code == TPM2_CC_FLUSH_CONTEXT {
+                    let h =
+                        u32::from_be_bytes([command[10], command[11], command[12], command[13]]);
+                    self.flushed_handles.push(h);
+                    return self.inner.transmit(command);
+                }
+                let mut resp = self.inner.transmit(command)?;
+                if hdr.code == TPM2_CC_CREATE_PRIMARY {
+                    assert_eq!(
+                        u32::from_be_bytes([resp[10], resp[11], resp[12], resp[13]]),
+                        0x8000_0001
+                    );
+                    match self.mode {
+                        CorruptMode::CreationHash => {
+                            let out_pub_len = u16::from_be_bytes([resp[18], resp[19]]) as usize;
+                            let cd_len_off = 20 + out_pub_len;
+                            let cd_len =
+                                u16::from_be_bytes([resp[cd_len_off], resp[cd_len_off + 1]])
+                                    as usize;
+                            let ch_body_off = cd_len_off + 2 + cd_len + 2;
+                            resp[ch_body_off] ^= 0x01;
+                        }
+                        CorruptMode::NonRestrictedAttrs => {
+                            let attrs =
+                                u32::from_be_bytes([resp[24], resp[25], resp[26], resp[27]])
+                                    & !TPMA_OBJECT_RESTRICTED;
+                            resp[24..28].copy_from_slice(&attrs.to_be_bytes());
+                        }
+                    }
+                }
+                Ok(resp)
+            }
+        }
+
+        // Case 1: TPM_RC_SUCCESS with valid transient handle 0x8000_0001 and corrupted creationHash
+        let dev1 = SoftwareTpm2ReferenceDevice::from_deterministic_seed(
+            [0x51; 32],
+            DEFAULT_TPM2_PERSISTENT_AK_HANDLE,
+            [[0x33; 32]; TPM2_PCR_COUNT],
+        )
+        .unwrap();
+        let mut t1 = CorruptCreatePrimaryTransport {
+            inner: dev1,
+            mode: CorruptMode::CreationHash,
+            flushed_handles: Vec::new(),
+        };
+        let err1 = tpm2_create_primary_p256_ak(&mut t1, Tpm2TransientHierarchy::Null).unwrap_err();
+        assert!(matches!(err1, PresignError::AttestationPolicyViolation(_)));
+        assert!(err1.to_string().contains("creationHash"));
+        assert_eq!(t1.flushed_handles, vec![0x8000_0001]);
+        assert_eq!(t1.inner.active_transient_handle_count(), 0);
+
+        // Case 2: TPM_RC_SUCCESS with valid transient handle 0x8000_0001 and non-restricted attrs
+        let dev2 = SoftwareTpm2ReferenceDevice::from_deterministic_seed(
+            [0x52; 32],
+            DEFAULT_TPM2_PERSISTENT_AK_HANDLE,
+            [[0x33; 32]; TPM2_PCR_COUNT],
+        )
+        .unwrap();
+        let mut t2 = CorruptCreatePrimaryTransport {
+            inner: dev2,
+            mode: CorruptMode::NonRestrictedAttrs,
+            flushed_handles: Vec::new(),
+        };
+        let err2 = tpm2_create_primary_p256_ak(&mut t2, Tpm2TransientHierarchy::Null).unwrap_err();
+        assert!(matches!(err2, PresignError::AttestationPolicyViolation(_)));
+        assert!(err2.to_string().contains("object_attributes"));
+        assert_eq!(t2.flushed_handles, vec![0x8000_0001]);
+        assert_eq!(t2.inner.active_transient_handle_count(), 0);
+    }
+
+    #[test]
+    fn execute_transient_attestation_quote_rejects_cap_handles_more_data_true() {
+        struct TruncatedCapHandlesTransport {
+            inner: SoftwareTpm2ReferenceDevice,
+        }
+
+        impl Tpm2Transport for TruncatedCapHandlesTransport {
+            fn evidence_tier(&self) -> EvidenceTier {
+                self.inner.evidence_tier()
+            }
+
+            fn transmit(&mut self, command: &[u8]) -> Result<Vec<u8>, PresignError> {
+                let hdr = Tpm2Header::parse_exact_frame(command)?;
+                if hdr.code == TPM2_CC_GET_CAPABILITY {
+                    let cap =
+                        u32::from_be_bytes([command[10], command[11], command[12], command[13]]);
+                    if cap == TPM_CAP_HANDLES {
+                        let mut body = Vec::new();
+                        body.push(1u8); // moreData = true
+                        body.extend_from_slice(&TPM_CAP_HANDLES.to_be_bytes());
+                        body.extend_from_slice(&0u32.to_be_bytes()); // empty partial handle list
+                        return finalize_tpm2_frame(TPM_ST_NO_SESSIONS, TPM_RC_SUCCESS, &body);
+                    }
+                }
+                self.inner.transmit(command)
+            }
+        }
+
+        let dev = SoftwareTpm2ReferenceDevice::from_deterministic_seed(
+            [0x53; 32],
+            DEFAULT_TPM2_PERSISTENT_AK_HANDLE,
+            [[0x44; 32]; TPM2_PCR_COUNT],
+        )
+        .unwrap();
+        let mut transport = TruncatedCapHandlesTransport { inner: dev };
+        let extra = sha256_bytes(b"cap-handles-more-data-check");
+        let sel = PcrSelectionSha256::from_pcr_indices(&[0, 7]).unwrap();
+
+        let err = execute_transient_attestation_quote(
+            &mut transport,
+            Tpm2TransientHierarchy::Null,
+            &extra,
+            sel,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PresignError::AttestationPolicyViolation(_)));
+        assert!(err.to_string().contains("moreData=true"));
+        assert_eq!(transport.inner.active_transient_handle_count(), 0);
     }
 }

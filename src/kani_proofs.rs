@@ -20,6 +20,13 @@ use crate::rotation::{
     SchemaScopeCompatError, TrustBundleSchemaVersion, MAX_PURPOSE_SCOPES_PER_KEY,
     MAX_PURPOSE_SCOPE_LEN, TRUST_BUNDLE_SCHEMA_V1, TRUST_BUNDLE_SCHEMA_V2,
 };
+use crate::tpm2_protocol::{
+    is_nv_safe_tpm2_command, validate_sign_handle, validate_transient_handle,
+    DEFAULT_TPM2_PERSISTENT_AK_HANDLE, TPM2_CC_CREATE_PRIMARY, TPM2_CC_FLUSH_CONTEXT,
+    TPM2_CC_GET_CAPABILITY, TPM2_CC_PCR_READ, TPM2_CC_QUOTE, TPM2_CC_READ_PUBLIC,
+    TPM_HT_PERSISTENT_MAX, TPM_HT_PERSISTENT_MIN, TPM_HT_TRANSIENT_MAX, TPM_HT_TRANSIENT_MIN,
+    TPM_RH_NULL, TPM_RH_OWNER,
+};
 use crate::types::{DefenseLayer, HostBinding, HostContext, SubjectKind, SCHEMA_VERSION_V1};
 use crate::verify::{verify_host_binding, verify_temporal_and_epoch};
 
@@ -799,4 +806,79 @@ fn proof_prod_canonical_header_worst_case_max_key_id_and_overflow() {
         &over_key,
     )
     .is_none());
+}
+
+/// Proof 15: Production `is_nv_safe_tpm2_command` strictly allows ONLY the 6 NV-safe TPM 2.0
+/// commands (`GetCapability`, `PCR_Read`, `ReadPublic`, `CreatePrimary`, `Quote`, `FlushContext`)
+/// and unconditionally rejects all NV mutation, `EvictControl`, `Clear`, `HierarchyChangeAuth`,
+/// `Shutdown`, and `PCR_Extend` command codes across the entire `u32` domain.
+#[kani::proof]
+fn proof_prod_tpm2_nv_safe_command_allowlist() {
+    let cc: u32 = kani::any();
+    let allowed = is_nv_safe_tpm2_command(cc);
+
+    let expected = cc == TPM2_CC_GET_CAPABILITY
+        || cc == TPM2_CC_PCR_READ
+        || cc == TPM2_CC_READ_PUBLIC
+        || cc == TPM2_CC_CREATE_PRIMARY
+        || cc == TPM2_CC_QUOTE
+        || cc == TPM2_CC_FLUSH_CONTEXT;
+    assert!(allowed == expected);
+
+    // Explicit rejection assertions for NV-writing / persistent / destructive TPM2 command codes.
+    const TPM2_CC_EVICT_CONTROL: u32 = 0x0000_0120;
+    const TPM2_CC_NV_UNDEFINE_SPACE: u32 = 0x0000_0122;
+    const TPM2_CC_CLEAR: u32 = 0x0000_0126;
+    const TPM2_CC_CLEAR_CONTROL: u32 = 0x0000_0127;
+    const TPM2_CC_HIERARCHY_CHANGE_AUTH: u32 = 0x0000_0129;
+    const TPM2_CC_NV_DEFINE_SPACE: u32 = 0x0000_012A;
+    const TPM2_CC_NV_INCREMENT: u32 = 0x0000_0134;
+    const TPM2_CC_NV_SET_BITS: u32 = 0x0000_0135;
+    const TPM2_CC_NV_EXTEND: u32 = 0x0000_0136;
+    const TPM2_CC_NV_WRITE: u32 = 0x0000_0137;
+    const TPM2_CC_NV_WRITE_LOCK: u32 = 0x0000_0138;
+    const TPM2_CC_SHUTDOWN: u32 = 0x0000_0145;
+    const TPM2_CC_PCR_EXTEND: u32 = 0x0000_0182;
+
+    assert!(!is_nv_safe_tpm2_command(TPM2_CC_EVICT_CONTROL));
+    assert!(!is_nv_safe_tpm2_command(TPM2_CC_NV_UNDEFINE_SPACE));
+    assert!(!is_nv_safe_tpm2_command(TPM2_CC_CLEAR));
+    assert!(!is_nv_safe_tpm2_command(TPM2_CC_CLEAR_CONTROL));
+    assert!(!is_nv_safe_tpm2_command(TPM2_CC_HIERARCHY_CHANGE_AUTH));
+    assert!(!is_nv_safe_tpm2_command(TPM2_CC_NV_DEFINE_SPACE));
+    assert!(!is_nv_safe_tpm2_command(TPM2_CC_NV_INCREMENT));
+    assert!(!is_nv_safe_tpm2_command(TPM2_CC_NV_SET_BITS));
+    assert!(!is_nv_safe_tpm2_command(TPM2_CC_NV_EXTEND));
+    assert!(!is_nv_safe_tpm2_command(TPM2_CC_NV_WRITE));
+    assert!(!is_nv_safe_tpm2_command(TPM2_CC_NV_WRITE_LOCK));
+    assert!(!is_nv_safe_tpm2_command(TPM2_CC_SHUTDOWN));
+    assert!(!is_nv_safe_tpm2_command(TPM2_CC_PCR_EXTEND));
+}
+
+/// Proof 16: Production `validate_transient_handle` accepts strictly `0x8000_0000..=0x80FF_FFFF`
+/// and rejects persistent, NV index, hierarchy, and out-of-range handles; `validate_sign_handle`
+/// accepts strictly transient or persistent handle ranges.
+#[kani::proof]
+fn proof_prod_tpm2_validate_transient_handle_strict_range() {
+    let handle: u32 = kani::any();
+    let res = validate_transient_handle(handle);
+
+    let in_transient = handle >= TPM_HT_TRANSIENT_MIN && handle <= TPM_HT_TRANSIENT_MAX;
+    assert!(res.is_ok() == in_transient);
+    if in_transient {
+        assert!(matches!(res, Ok(h) if h == handle));
+    }
+
+    // Explicit rejections for persistent, NV index, and hierarchy handles.
+    assert!(validate_transient_handle(TPM_HT_TRANSIENT_MIN - 1).is_err());
+    assert!(validate_transient_handle(TPM_HT_PERSISTENT_MIN).is_err());
+    assert!(validate_transient_handle(DEFAULT_TPM2_PERSISTENT_AK_HANDLE).is_err());
+    assert!(validate_transient_handle(TPM_HT_PERSISTENT_MAX).is_err());
+    assert!(validate_transient_handle(0x0100_0000).is_err()); // NV index handle
+    assert!(validate_transient_handle(TPM_RH_OWNER).is_err());
+    assert!(validate_transient_handle(TPM_RH_NULL).is_err());
+
+    // `validate_sign_handle` accepts strictly transient OR persistent handles.
+    let in_persistent = handle >= TPM_HT_PERSISTENT_MIN && handle <= TPM_HT_PERSISTENT_MAX;
+    assert!(validate_sign_handle(handle).is_ok() == (in_transient || in_persistent));
 }
