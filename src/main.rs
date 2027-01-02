@@ -3,8 +3,10 @@
 
 use clap::{Parser, Subcommand};
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 use veil_presign::rotation::{
     init_trust_bundle, load_trust_bundle_file, normalize_purpose_scopes, revoke_device_key,
@@ -12,18 +14,21 @@ use veil_presign::rotation::{
     verify_trust_bundle, write_atomic_regular_file, ManagedDeviceKey, OfflineSyncPolicy,
 };
 use veil_presign::{
-    decode_hex_fixed, encode_hex, exec_verified_command, generate_keypair,
-    handle_stdio_signer_request, hash_file_pinned, load_fido2_assertion_file,
+    decode_hex_fixed, encode_hex, exec_verified_command, execute_transient_attestation_quote,
+    generate_keypair, handle_stdio_signer_request, hash_file_pinned, load_fido2_assertion_file,
     load_fido2_public_key_file, load_linux_hw_public_key_file, load_public_key_file,
     load_se_public_key_file, load_secret_key_file, load_tpm2_public_key_file,
     load_tpm2_quote_attestation_file, probe_linux_hw_rot, probe_linux_hw_rot_with_tpm2_cap,
-    read_bounded, save_public_key_file, save_secret_key_file, sha256_file, sign_payload,
+    read_bounded, save_public_key_file, save_secret_key_file, save_tpm2_public_key_file,
+    save_tpm2_quote_attestation_file, sha256_bytes, sha256_file, sign_payload,
     sign_payload_external_with_verifier, verify_envelope, verify_fido2_assertion,
     verify_tpm2_quote_attestation_struct, verify_tree_manifest, AppleSecureEnclaveVerifier,
     DefenseLayer, ExecGateRequest, ExternalSignOptions, ExternalSignerTransport,
     HardwareAttestationVerifier, HostBinding, HostContext, LinuxHwAttestationVerifier,
-    PcrSelectionSha256, PreSignEnvelope, SignRequest, SubjectKind, VerifyOptions,
-    DEFAULT_SIGNER_TIMEOUT_MS, MAX_SIGNER_RESPONSE_BYTES,
+    NvSafeDeviceTpm2Transport, PcrSelectionSha256, PreSignEnvelope, SignRequest,
+    SocketTpm2Transport, SoftwareTpm2ReferenceDevice, SubjectKind, Tpm2TransientHierarchy,
+    VerifyOptions, DEFAULT_SIGNER_TIMEOUT_MS, DEFAULT_TPM2_PERSISTENT_AK_HANDLE,
+    DEFAULT_TPM2_SOCKET_TIMEOUT_MS, MAX_SIGNER_RESPONSE_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -288,6 +293,41 @@ enum TrustCommands {
         /// Expected SHA-256 PCR indices (e.g. `0,4,7`) or 3-byte mask hex (e.g. `0x910000`)
         #[arg(long = "expected-pcrs")]
         expected_pcrs: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Execute an NV-safe transient-handle TPM 2.0 Quote attestation lifecycle (CreatePrimary -> Quote -> FlushContext)
+    Tpm2TransientQuote {
+        /// Linux TPM2 resource manager char device (e.g. `/dev/tpmrm0`)
+        #[arg(long)]
+        device: Option<PathBuf>,
+        /// Loopback TCP socket of an isolated TPM2 simulator (`127.0.0.1:PORT`)
+        #[arg(long)]
+        socket_tcp: Option<String>,
+        /// Local Unix domain socket of an isolated TPM2 simulator
+        #[arg(long)]
+        socket_unix: Option<PathBuf>,
+        /// In-process deterministic pure-Rust TPM2 reference device (Tier 3)
+        #[arg(long)]
+        software_ref: bool,
+        /// Socket I/O timeout in milliseconds (for `--socket-tcp` / `--socket-unix`)
+        #[arg(long, default_value_t = DEFAULT_TPM2_SOCKET_TIMEOUT_MS)]
+        timeout_ms: u64,
+        /// Primary hierarchy (`null` or `owner`, default `null`)
+        #[arg(long, default_value = "null")]
+        hierarchy: String,
+        /// SHA-256 PCR indices (e.g. `0,7`) or 3-byte mask hex (e.g. `0x810000`)
+        #[arg(long, default_value = "0,7")]
+        pcrs: String,
+        /// Optional 64-char lowercase hex 32-byte extraData challenge (generated randomly if omitted)
+        #[arg(long)]
+        extra_data_hex: Option<String>,
+        /// Optional path to write `veil-tpm2-quote-attest-v1` JSON
+        #[arg(long)]
+        attestation_out: Option<PathBuf>,
+        /// Optional path to write `veil-tpm2-pubkey-v1` JSON
+        #[arg(long)]
+        pubkey_out: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -1076,6 +1116,146 @@ fn run(cli: Cli) -> Result<i32, String> {
                         rep.pcr_indices,
                         rep.pcr_digest_sha256,
                         rep.firmware_version
+                    );
+                }
+                Ok(0)
+            }
+            TrustCommands::Tpm2TransientQuote {
+                device,
+                socket_tcp,
+                socket_unix,
+                software_ref,
+                timeout_ms,
+                hierarchy,
+                pcrs,
+                extra_data_hex,
+                attestation_out,
+                pubkey_out,
+                json,
+            } => {
+                let transport_count = usize::from(device.is_some())
+                    + usize::from(socket_tcp.is_some())
+                    + usize::from(socket_unix.is_some())
+                    + usize::from(software_ref);
+                if transport_count != 1 {
+                    return Err(
+                        "exactly one of --device, --socket-tcp, --socket-unix, or --software-ref must be specified"
+                            .to_owned(),
+                    );
+                }
+
+                let parsed_hierarchy =
+                    Tpm2TransientHierarchy::from_str(&hierarchy).map_err(|e| e.to_string())?;
+                let selection = PcrSelectionSha256::parse_spec(&pcrs).map_err(|e| e.to_string())?;
+                let extra_data = match extra_data_hex {
+                    Some(hex) => {
+                        decode_hex_fixed::<32>(&hex, "extra_data_hex").map_err(|e| e.to_string())?
+                    }
+                    None => {
+                        let mut nonce = [0u8; 32];
+                        getrandom::fill(&mut nonce)
+                            .map_err(|e| format!("CSPRNG failure generating extra_data: {e}"))?;
+                        nonce
+                    }
+                };
+
+                let result = if let Some(dev_path) = device {
+                    let mut transport =
+                        NvSafeDeviceTpm2Transport::new(&dev_path).map_err(|e| e.to_string())?;
+                    let mut res = execute_transient_attestation_quote(
+                        &mut transport,
+                        parsed_hierarchy,
+                        &extra_data,
+                        selection,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    res.capability.target_device = dev_path.display().to_string();
+                    res
+                } else if let Some(addr_str) = socket_tcp {
+                    let addr: SocketAddr = addr_str
+                        .parse()
+                        .map_err(|e| format!("invalid --socket-tcp address '{addr_str}': {e}"))?;
+                    let mut transport = SocketTpm2Transport::connect_tcp(addr, timeout_ms)
+                        .map_err(|e| e.to_string())?;
+                    let mut res = execute_transient_attestation_quote(
+                        &mut transport,
+                        parsed_hierarchy,
+                        &extra_data,
+                        selection,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    res.capability.target_device = format!("tcp://{addr}");
+                    res
+                } else if let Some(sock_path) = socket_unix {
+                    #[cfg(unix)]
+                    {
+                        let mut transport =
+                            SocketTpm2Transport::connect_unix(&sock_path, timeout_ms)
+                                .map_err(|e| e.to_string())?;
+                        let mut res = execute_transient_attestation_quote(
+                            &mut transport,
+                            parsed_hierarchy,
+                            &extra_data,
+                            selection,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        res.capability.target_device = sock_path.display().to_string();
+                        res
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = (sock_path, timeout_ms);
+                        return Err("--socket-unix is only supported on Unix platforms".to_owned());
+                    }
+                } else {
+                    let mut ref_pcrs = [[0u8; 32]; 24];
+                    for (idx, slot) in ref_pcrs.iter_mut().enumerate() {
+                        *slot = sha256_bytes(&[b'P', b'C', b'R', idx as u8]);
+                    }
+                    let mut transport = SoftwareTpm2ReferenceDevice::from_deterministic_seed(
+                        sha256_bytes(b"veil-presign-software-ref-seed-v1"),
+                        DEFAULT_TPM2_PERSISTENT_AK_HANDLE,
+                        ref_pcrs,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    let mut res = execute_transient_attestation_quote(
+                        &mut transport,
+                        parsed_hierarchy,
+                        &extra_data,
+                        selection,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    res.capability.target_device = "software_ref".to_owned();
+                    res
+                };
+
+                if let Some(attest_path) = attestation_out {
+                    save_tpm2_quote_attestation_file(&attest_path, &result.attestation)
+                        .map_err(|e| e.to_string())?;
+                }
+                if let Some(pub_path) = pubkey_out {
+                    save_tpm2_public_key_file(&pub_path, &result.public_key)
+                        .map_err(|e| e.to_string())?;
+                }
+
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "TPM2_TRANSIENT_QUOTE_OK evidence_tier={} hierarchy={} pcrs={:?} pcr_digest={} handle={} flushed={} nv_written={} residual_handles={} tamper_rejected={} low_s_normalized={}",
+                        result.evidence_tier,
+                        result.hierarchy,
+                        result.pcr_indices,
+                        result.expected_pcr_digest_sha256,
+                        result.transient_handle_hex,
+                        result.transient_handle_flushed,
+                        result.nv_written,
+                        result.residual_handles,
+                        result.pcr_tamper_rejected,
+                        result.signature_normalized_low_s
                     );
                 }
                 Ok(0)

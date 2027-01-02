@@ -10,7 +10,7 @@ Build-time provenance (SLSA + Cosign) proves how an artifact was built, while `v
 - **Rollback protection**: strictly enforces `monotonic_epoch >= min_monotonic_epoch` and `issued_at_unix <= now < expires_at_unix`.
 - **Host & inode binding**: optional `os`, `arch`, `workload_id`, and Linux `(dev, ino)` pinning.
 - **Linux TOCTOU-resistant `exec-gate`**: pins the target with `O_PATH | O_NOFOLLOW | O_CLOEXEC`, rejects symlinks and world-writable files, streams SHA-256 from `/proc/self/fd/<opath_fd>`, verifies the envelope, and executes `/proc/self/fd/<read_fd>` with zero `unsafe` code.
-- **Heterogeneous Hardware Root of Trust (`KeyTrustBundleV2`, TPM 2.0, FIDO2, PIV, Apple SE)**: root-signed trust bundles (`veil-presign.trust-bundle.v2`, domain-separated from v1 to prevent scope-stripping downgrades) bind strict ASCII `--purpose-scope` claims per key with fail-closed verification. Supports heterogeneous hardware RoT verification across TCG TPM 2.0 (`TPMS_ATTEST` Quote + SHA-256 PCR selection/digest + restricted AK attributes), CTAP2/FIDO2 (`authenticatorData || clientDataHash` ES256 with `UP`/`UV` and no cloud-sync `BE`/`BS` flags), NIST SP 800-73-4 PIV, and Apple Secure Enclave low-S P-256 ECDSA attestations, plus read-only host discovery (`trust probe-hw --tpm2-cap`).
+- **Heterogeneous Hardware Root of Trust (`KeyTrustBundleV2`, TPM 2.0, FIDO2, PIV, Apple SE)**: root-signed trust bundles (`veil-presign.trust-bundle.v2`, domain-separated from v1 to prevent scope-stripping downgrades) bind strict ASCII `--purpose-scope` claims per key with fail-closed verification. Supports heterogeneous hardware RoT verification across TCG TPM 2.0 (`TPMS_ATTEST` Quote + SHA-256 PCR selection/digest + restricted AK attributes), pure-Rust `#![forbid(unsafe_code)]` Linux `/dev/tpmrm0` NV-safe device transport (`trust tpm2-transient-quote`: read-only `TPM2_GetCapability`/`TPM2_PCR_Read` + transient `TPM2_CreatePrimary`/`TPM2_Quote`/`TPM2_FlushContext` + post-flush `TPM_CAP_HANDLES` verification with 0 NV writes and 0 residual handles), CTAP2/FIDO2 (`authenticatorData || clientDataHash` ES256 with `UP`/`UV` and no cloud-sync `BE`/`BS` flags), NIST SP 800-73-4 PIV, and Apple Secure Enclave low-S P-256 ECDSA attestations, plus read-only host discovery (`trust probe-hw --tpm2-cap`).
 - **Direct production-code Kani proofs (Lv 61)**: `src/kani_proofs.rs` formally verifies the actual production temporal, epoch, host-binding, constant-time digest, hex codec, layer canonicalization, and canonical-byte framing functions directly, complemented by `tests/lv61_property_fuzz.rs`.
 
 ## CLI Usage
@@ -133,6 +133,13 @@ veil-presign trust tpm2-quote-verify \
   --expected-pcr-digest-hex <64-hex-sha256> \
   --expected-pcrs 0,4,7 \
   --json
+
+veil-presign trust tpm2-transient-quote \
+  --software-ref \
+  --pcrs 0,7 \
+  --json
+# On Linux with /dev/tpmrm0 access (NV-safe, transient handle flushed immediately):
+# veil-presign trust tpm2-transient-quote --device /dev/tpmrm0 --hierarchy null --pcrs 0,7 --json
 
 veil-presign trust fido2-verify \
   --assertion ./fido2.assertion.json \
