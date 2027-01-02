@@ -6,7 +6,8 @@
 use crate::canonical::{ct_eq_32, decode_hex_fixed, encode_hex, sha256_bytes, validate_key_id};
 use crate::linux_hw_rot::LINUX_HW_PUBLIC_KEY_SCHEMA_V1;
 use crate::rotation::{read_bounded_regular_string, write_atomic_regular_file};
-use crate::types::PresignError;
+use crate::types::{PresignError, TrustedKey};
+use ed25519_dalek::{Signature as Ed25519Signature, SigningKey as Ed25519SigningKey};
 use p256::ecdsa::{
     signature::{Signer as P256Signer, Verifier as P256Verifier},
     Signature as P256Signature, SigningKey as P256SigningKey, VerifyingKey as P256VerifyingKey,
@@ -112,6 +113,11 @@ pub const DEFAULT_TPM2_AK_OBJECT_ATTRIBUTES: u32 = 0x0005_0072;
 
 pub const TPM2_QUOTE_ATTESTATION_SCHEMA_V1: &str = "veil-tpm2-quote-attest-v1";
 pub const TPM2_PUBLIC_KEY_SCHEMA_V1: &str = "veil-tpm2-pubkey-v1";
+pub const TPM2_PCR_BASELINE_SCHEMA_V1: &str = "veil-presign.tpm2-pcr-baseline.v1";
+pub const TPM2_PCR_PLANNED_UPDATE_SCHEMA_V1: &str = "veil-presign.tpm2-pcr-planned-update.v1";
+pub const TPM2_PCR_UPDATE_DOMAIN_V1: &[u8] = b"VEIL_PRESIGN_TPM2_PCR_UPDATE_V1\0";
+pub const MAX_PCR_UPDATE_TTL_SECS: u64 = 86_400;
+pub const MAX_PCR_UPDATE_REASON_LEN: usize = 256;
 pub const MAX_TPM2_FILE_BYTES: u64 = 32 * 1024;
 pub const MAX_TPM2B_NAME_BYTES: usize = 68;
 pub const MAX_TPM2B_EXTRA_DATA_BYTES: usize = 64;
@@ -120,15 +126,23 @@ pub const MAX_CAPABILITY_PROPERTIES: u32 = 64;
 /// Explicit hardware attestation evidence provenance tier.
 /// Prevents conflating physical TPM 2.0 silicon, an isolated `swtpm` socket process,
 /// and the in-process pure-Rust protocol reference device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+///
+/// Strict numeric rank ordering: lower rank = stronger hardware assurance
+/// (`Tier1PhysicalHardware = 1 < Tier2IsolatedEmulator = 2 < Tier3SoftwareReference = 3`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceTier {
-    Tier1PhysicalHardware,
-    Tier2IsolatedEmulator,
-    Tier3SoftwareReference,
+    Tier1PhysicalHardware = 1,
+    Tier2IsolatedEmulator = 2,
+    Tier3SoftwareReference = 3,
 }
 
 impl EvidenceTier {
+    pub const fn rank(self) -> u8 {
+        self as u8
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Tier1PhysicalHardware => "tier1_physical_hardware",
@@ -139,6 +153,21 @@ impl EvidenceTier {
 
     pub const fn is_physical_hardware(self) -> bool {
         matches!(self, Self::Tier1PhysicalHardware)
+    }
+}
+
+impl std::str::FromStr for EvidenceTier {
+    type Err = PresignError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "tier1_physical_hardware" | "tier1" => Ok(Self::Tier1PhysicalHardware),
+            "tier2_isolated_emulator" | "tier2" => Ok(Self::Tier2IsolatedEmulator),
+            "tier3_software_reference" | "tier3" => Ok(Self::Tier3SoftwareReference),
+            _ => Err(PresignError::InvalidField(format!(
+                "unsupported evidence_tier '{s}': expected tier1_physical_hardware, tier2_isolated_emulator, or tier3_software_reference"
+            ))),
+        }
     }
 }
 
@@ -1374,6 +1403,13 @@ pub struct Tpm2QuoteAttestationFileV1 {
     pub signature_s_hex: String,
 }
 
+impl Tpm2QuoteAttestationFileV1 {
+    pub fn parse_tpms_attest(&self) -> Result<TpmsAttestQuote, PresignError> {
+        let raw_attest = decode_hex_bounded_lower(&self.tpms_attest_hex, "tpms_attest_hex", 1024)?;
+        TpmsAttestQuote::from_bytes(&raw_attest)
+    }
+}
+
 impl Tpm2QuoteResponse {
     pub fn to_attestation_file(
         &self,
@@ -1405,6 +1441,35 @@ pub struct Tpm2PublicKeyFileV1 {
     pub persistent_handle: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_pcr_digest_sha256: Option<String>,
+}
+
+impl Tpm2PublicKeyFileV1 {
+    pub fn to_pinned_ak_key(&self) -> Result<PinnedTpm2AkKey, PresignError> {
+        if self.schema != TPM2_PUBLIC_KEY_SCHEMA_V1 {
+            return Err(PresignError::InvalidField(format!(
+                "unsupported TPM2 public key schema: expected {TPM2_PUBLIC_KEY_SCHEMA_V1}, got {}",
+                self.schema
+            )));
+        }
+        validate_key_id(&self.key_id)?;
+        validate_key_id(&self.device_id)?;
+        if let Some(handle) = self.persistent_handle {
+            validate_persistent_handle(handle)?;
+        }
+        let sec1 = decode_hex_fixed::<65>(&self.ak_public_key_sec1_hex, "ak_public_key_sec1_hex")?;
+        validate_uncompressed_p256_sec1(&sec1)?;
+        let expected_pcr = match self.expected_pcr_digest_sha256.as_deref() {
+            Some(h) => Some(decode_hex_fixed::<32>(h, "expected_pcr_digest_sha256")?),
+            None => None,
+        };
+        Ok(PinnedTpm2AkKey {
+            key_id: self.key_id.clone(),
+            device_id: self.device_id.clone(),
+            ak_public_key_sec1: sec1,
+            expected_pcr_digest_sha256: expected_pcr,
+            provisioned_evidence_tier: self.provisioned_evidence_tier,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1633,25 +1698,7 @@ pub fn load_tpm2_public_key_file(path: &Path) -> Result<PinnedTpm2AkKey, Presign
 
     if schema == TPM2_PUBLIC_KEY_SCHEMA_V1 {
         let parsed: Tpm2PublicKeyFileV1 = serde_json::from_str(&raw)?;
-        validate_key_id(&parsed.key_id)?;
-        validate_key_id(&parsed.device_id)?;
-        if let Some(handle) = parsed.persistent_handle {
-            validate_persistent_handle(handle)?;
-        }
-        let sec1 =
-            decode_hex_fixed::<65>(&parsed.ak_public_key_sec1_hex, "ak_public_key_sec1_hex")?;
-        validate_uncompressed_p256_sec1(&sec1)?;
-        let expected_pcr = match parsed.expected_pcr_digest_sha256.as_deref() {
-            Some(h) => Some(decode_hex_fixed::<32>(h, "expected_pcr_digest_sha256")?),
-            None => None,
-        };
-        Ok(PinnedTpm2AkKey {
-            key_id: parsed.key_id,
-            device_id: parsed.device_id,
-            ak_public_key_sec1: sec1,
-            expected_pcr_digest_sha256: expected_pcr,
-            provisioned_evidence_tier: parsed.provisioned_evidence_tier,
-        })
+        parsed.to_pinned_ak_key()
     } else if schema == LINUX_HW_PUBLIC_KEY_SCHEMA_V1 {
         Err(PresignError::AttestationPolicyViolation(
             "legacy veil-linux-hw-pubkey-v1 lacks provisioned_evidence_tier; use veil-tpm2-pubkey-v1"
@@ -2758,6 +2805,7 @@ impl SocketTpm2Transport {
     pub fn connect_unix(path: &Path, timeout_ms: u64) -> Result<Self, PresignError> {
         use std::os::unix::fs::FileTypeExt;
         let timeout = validate_tpm2_socket_timeout_ms(timeout_ms)?;
+        crate::rotation::reject_symlink_ancestors_and_parent_traversal(path)?;
         let meta = fs::symlink_metadata(path).map_err(|e| {
             PresignError::UnsafeTarget(format!(
                 "cannot inspect TPM2 Unix socket {}: {e}",
@@ -3399,6 +3447,741 @@ impl Tpm2Transport for SoftwareTpm2ReferenceDevice {
     }
 }
 
+// ============================================================================
+// PCR Baseline Management & Signed Planned-Update Transition (Lv 83)
+// ============================================================================
+
+/// Pure Kani-verifiable SHA-256 PCR selection mask validator.
+///
+/// Returns the number of selected PCRs (`1..=24`) and rejects the empty mask `[0, 0, 0]`.
+pub fn validate_pcr_selection_mask(mask: [u8; 3]) -> Result<u8, &'static str> {
+    if mask == [0, 0, 0] {
+        return Err("TPM2 SHA-256 PCR selection mask must not be empty");
+    }
+    let count = (mask[0].count_ones() + mask[1].count_ones() + mask[2].count_ones()) as u8;
+    Ok(count)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PcrBaselineVerdict {
+    Matched,
+    PlannedTransitionApproved,
+    RejectedUnsafeTpmState,
+    RejectedTierDowngrade,
+    RejectedMaskMismatch,
+    RejectedClockRollback,
+    RejectedHostMismatch,
+    RejectedUnsignedDrift,
+    RejectedInvalidTransition,
+}
+
+impl PcrBaselineVerdict {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Matched => "matched",
+            Self::PlannedTransitionApproved => "planned_transition_approved",
+            Self::RejectedUnsafeTpmState => "rejected_unsafe_tpm_state",
+            Self::RejectedTierDowngrade => "rejected_tier_downgrade",
+            Self::RejectedMaskMismatch => "rejected_mask_mismatch",
+            Self::RejectedClockRollback => "rejected_clock_rollback",
+            Self::RejectedHostMismatch => "rejected_host_mismatch",
+            Self::RejectedUnsignedDrift => "rejected_unsigned_drift",
+            Self::RejectedInvalidTransition => "rejected_invalid_transition",
+        }
+    }
+
+    pub const fn is_accepted(self) -> bool {
+        matches!(self, Self::Matched | Self::PlannedTransitionApproved)
+    }
+}
+
+impl fmt::Display for PcrBaselineVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcrPlannedTransitionCheck<'a> {
+    pub from_digest: &'a [u8; 32],
+    pub to_digest: &'a [u8; 32],
+    pub update_mask: [u8; 3],
+    pub update_tier_rank: u8,
+    pub target_epoch: u64,
+    pub expires_at_unix: u64,
+    pub signature_valid: bool,
+}
+
+/// Pure Kani-verifiable fail-closed decision function for TPM 2.0 PCR baseline checks
+/// and authority-signed planned PCR update transitions.
+///
+/// Enforces:
+/// - NV-safe transient TPM state (`!nv_written && transient_flushed && residual_handles == 0`)
+/// - Strict evidence-tier monotonicity (`1 <= live_tier_rank <= baseline_tier_rank <= 3`)
+/// - Non-empty matching PCR selection mask
+/// - Wall-clock monotonicity (`now_unix >= baseline_updated_at_unix`)
+/// - Host binding agreement (`host_binding_matches`)
+/// - No silent bypass of `planned_update` when `baseline_digest == live_digest`
+/// - Rejects no-op (`from_digest == to_digest`), invalid/tampered/expired, or downgraded updates
+#[allow(clippy::too_many_arguments)]
+pub fn check_pcr_baseline_or_signed_transition(
+    baseline_mask: [u8; 3],
+    live_mask: [u8; 3],
+    baseline_digest: &[u8; 32],
+    live_digest: &[u8; 32],
+    baseline_epoch: u64,
+    baseline_tier_rank: u8,
+    live_tier_rank: u8,
+    host_binding_matches: bool,
+    baseline_updated_at_unix: u64,
+    now_unix: u64,
+    nv_written: bool,
+    transient_flushed: bool,
+    residual_handles: u32,
+    planned_update: Option<PcrPlannedTransitionCheck<'_>>,
+) -> PcrBaselineVerdict {
+    if nv_written || !transient_flushed || residual_handles != 0 {
+        return PcrBaselineVerdict::RejectedUnsafeTpmState;
+    }
+    if !(1..=3).contains(&baseline_tier_rank)
+        || !(1..=3).contains(&live_tier_rank)
+        || live_tier_rank > baseline_tier_rank
+    {
+        return PcrBaselineVerdict::RejectedTierDowngrade;
+    }
+    if live_mask != baseline_mask || live_mask == [0, 0, 0] {
+        return PcrBaselineVerdict::RejectedMaskMismatch;
+    }
+    if now_unix < baseline_updated_at_unix {
+        return PcrBaselineVerdict::RejectedClockRollback;
+    }
+    if !host_binding_matches {
+        return PcrBaselineVerdict::RejectedHostMismatch;
+    }
+    match planned_update {
+        None => {
+            if baseline_epoch == 0 {
+                return PcrBaselineVerdict::RejectedInvalidTransition;
+            }
+            if ct_eq_32(baseline_digest, live_digest) {
+                PcrBaselineVerdict::Matched
+            } else {
+                PcrBaselineVerdict::RejectedUnsignedDrift
+            }
+        }
+        Some(u) => {
+            if !(1..=3).contains(&u.update_tier_rank) || u.update_tier_rank > baseline_tier_rank {
+                return PcrBaselineVerdict::RejectedTierDowngrade;
+            }
+            if u.signature_valid
+                && baseline_epoch > 0
+                && u.update_tier_rank == live_tier_rank
+                && u.update_tier_rank <= baseline_tier_rank
+                && u.update_mask == baseline_mask
+                && !ct_eq_32(u.from_digest, u.to_digest)
+                && ct_eq_32(u.from_digest, baseline_digest)
+                && ct_eq_32(u.to_digest, live_digest)
+                && u.target_epoch > baseline_epoch
+                && now_unix < u.expires_at_unix
+            {
+                PcrBaselineVerdict::PlannedTransitionApproved
+            } else {
+                PcrBaselineVerdict::RejectedInvalidTransition
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tpm2PcrBaselineV1 {
+    pub schema: String,
+    pub evidence_tier: EvidenceTier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    pub pcr_indices: Vec<u8>,
+    pub pcr_mask_hex: String,
+    pub pcr_values_sha256: Vec<String>,
+    pub expected_pcr_digest_sha256: String,
+    pub baseline_epoch: u64,
+    pub updated_at_unix: u64,
+}
+
+impl Tpm2PcrBaselineV1 {
+    pub fn from_transient_quote(
+        quote: &Tpm2TransientQuoteResult,
+        baseline_epoch: u64,
+        updated_at_unix: u64,
+    ) -> Result<Self, PresignError> {
+        Self::from_transient_quote_with_host(quote, baseline_epoch, updated_at_unix, None)
+    }
+
+    pub fn from_transient_quote_with_host(
+        quote: &Tpm2TransientQuoteResult,
+        baseline_epoch: u64,
+        updated_at_unix: u64,
+        host_id: Option<String>,
+    ) -> Result<Self, PresignError> {
+        if quote.nv_written || !quote.transient_handle_flushed || quote.residual_handles != 0 {
+            return Err(PresignError::AttestationPolicyViolation(format!(
+                "refusing to create PCR baseline from unsafe TPM2 quote state (nv_written={}, flushed={}, residual_handles={})",
+                quote.nv_written, quote.transient_handle_flushed, quote.residual_handles
+            )));
+        }
+        if let Some(ref h) = host_id {
+            validate_key_id(h)?;
+        }
+        let selection = PcrSelectionSha256::from_pcr_indices(&quote.pcr_indices)?;
+        let baseline = Self {
+            schema: TPM2_PCR_BASELINE_SCHEMA_V1.to_owned(),
+            evidence_tier: quote.evidence_tier,
+            host_id,
+            pcr_indices: selection.selected_indices(),
+            pcr_mask_hex: encode_hex(&selection.mask()),
+            pcr_values_sha256: quote.pcr_values_sha256.clone(),
+            expected_pcr_digest_sha256: quote.expected_pcr_digest_sha256.clone(),
+            baseline_epoch,
+            updated_at_unix,
+        };
+        let _ = validate_tpm2_pcr_baseline(&baseline)?;
+        Ok(baseline)
+    }
+}
+
+pub fn validate_tpm2_pcr_baseline(
+    baseline: &Tpm2PcrBaselineV1,
+) -> Result<(PcrSelectionSha256, [u8; 32]), PresignError> {
+    if baseline.schema != TPM2_PCR_BASELINE_SCHEMA_V1 {
+        return Err(PresignError::InvalidField(format!(
+            "unsupported TPM2 PCR baseline schema: expected {TPM2_PCR_BASELINE_SCHEMA_V1}, got {}",
+            baseline.schema
+        )));
+    }
+    if baseline.baseline_epoch == 0 {
+        return Err(PresignError::InvalidField(
+            "TPM2 PCR baseline baseline_epoch must be >= 1".to_owned(),
+        ));
+    }
+    if let Some(ref host_id) = baseline.host_id {
+        validate_key_id(host_id)?;
+    }
+    let mask = decode_hex_fixed::<3>(&baseline.pcr_mask_hex, "pcr_mask_hex")?;
+    let selection = PcrSelectionSha256::from_mask(mask)?;
+    let expected_indices = selection.selected_indices();
+    if baseline.pcr_indices != expected_indices {
+        return Err(PresignError::InvalidField(format!(
+            "TPM2 PCR baseline pcr_indices {:?} do not match pcr_mask_hex {}",
+            baseline.pcr_indices, baseline.pcr_mask_hex
+        )));
+    }
+    if baseline.pcr_values_sha256.len() != expected_indices.len() {
+        return Err(PresignError::InvalidField(format!(
+            "TPM2 PCR baseline pcr_values_sha256 count {} does not match selected PCR count {}",
+            baseline.pcr_values_sha256.len(),
+            expected_indices.len()
+        )));
+    }
+    let mut composite = Sha256::new();
+    for val_hex in &baseline.pcr_values_sha256 {
+        let pcr_bytes = decode_hex_fixed::<32>(val_hex, "pcr_values_sha256")?;
+        composite.update(pcr_bytes);
+    }
+    let recomputed: [u8; 32] = composite.finalize().into();
+    let expected_digest = decode_hex_fixed::<32>(
+        &baseline.expected_pcr_digest_sha256,
+        "expected_pcr_digest_sha256",
+    )?;
+    if !ct_eq_32(&recomputed, &expected_digest) {
+        return Err(PresignError::AttestationPolicyViolation(
+            "TPM2 PCR baseline expected_pcr_digest_sha256 does not match composite SHA-256 of pcr_values_sha256".to_owned(),
+        ));
+    }
+    Ok((selection, expected_digest))
+}
+
+/// Cryptographically and structurally validate a `Tpm2TransientQuoteResult` against an
+/// existing `Tpm2PcrBaselineV1` before trusting its PCR digest as a planned-update target:
+/// 1. NV-safe transient state (`!nv_written && transient_handle_flushed && residual_handles == 0`)
+/// 2. No evidence-tier downgrade (`tq.evidence_tier <= baseline.evidence_tier`) and identical `pcr_indices`
+/// 3. `compute_pcr_composite_sha256` over `tq.pcr_values_sha256` equals `tq.expected_pcr_digest_sha256`
+/// 4. `verify_tpm2_quote_attestation_struct(&tq.attestation, &pinned_ak, ...)` succeeds cryptographically
+pub fn verify_transient_quote_result_for_baseline(
+    tq: &Tpm2TransientQuoteResult,
+    baseline: &Tpm2PcrBaselineV1,
+) -> Result<[u8; 32], PresignError> {
+    if tq.nv_written || !tq.transient_handle_flushed || tq.residual_handles != 0 {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "refusing unsafe TPM2 transient quote (nv_written={}, flushed={}, residual_handles={})",
+            tq.nv_written, tq.transient_handle_flushed, tq.residual_handles
+        )));
+    }
+    let (baseline_sel, _) = validate_tpm2_pcr_baseline(baseline)?;
+    if tq.evidence_tier > baseline.evidence_tier {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "transient quote evidence_tier downgrade rejected: quote={} (rank {}) > baseline={} (rank {})",
+            tq.evidence_tier,
+            tq.evidence_tier.rank(),
+            baseline.evidence_tier,
+            baseline.evidence_tier.rank()
+        )));
+    }
+    if tq.pcr_indices != baseline.pcr_indices {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "transient quote pcr_indices {:?} do not match baseline pcr_indices {:?}",
+            tq.pcr_indices, baseline.pcr_indices
+        )));
+    }
+    let quote_sel = PcrSelectionSha256::from_pcr_indices(&tq.pcr_indices)?;
+    if quote_sel.mask() != baseline_sel.mask() {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "transient quote PCR mask 0x{} does not match baseline mask 0x{}",
+            encode_hex(&quote_sel.mask()),
+            baseline.pcr_mask_hex
+        )));
+    }
+    if tq.pcr_values_sha256.len() != tq.pcr_indices.len() {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "transient quote pcr_values_sha256 count {} does not match pcr_indices count {}",
+            tq.pcr_values_sha256.len(),
+            tq.pcr_indices.len()
+        )));
+    }
+    let mut pcr_bank = [[0u8; 32]; TPM2_PCR_COUNT];
+    for (&idx, val_hex) in tq.pcr_indices.iter().zip(tq.pcr_values_sha256.iter()) {
+        pcr_bank[usize::from(idx)] = decode_hex_fixed::<32>(val_hex, "pcr_values_sha256")?;
+    }
+    let recomputed = compute_pcr_composite_sha256(&pcr_bank, &quote_sel);
+    let expected_digest =
+        decode_hex_fixed::<32>(&tq.expected_pcr_digest_sha256, "expected_pcr_digest_sha256")?;
+    if !ct_eq_32(&recomputed, &expected_digest) {
+        return Err(PresignError::AttestationPolicyViolation(
+            "transient quote expected_pcr_digest_sha256 does not match compute_pcr_composite_sha256(pcr_values_sha256)".to_owned(),
+        ));
+    }
+    if tq.public_key.provisioned_evidence_tier != tq.evidence_tier {
+        return Err(PresignError::AttestationPolicyViolation(format!(
+            "transient quote public_key provisioned_evidence_tier ({}) does not match quote evidence_tier ({})",
+            tq.public_key.provisioned_evidence_tier, tq.evidence_tier
+        )));
+    }
+    if tq.ak_public_key_sec1_hex != tq.public_key.ak_public_key_sec1_hex {
+        return Err(PresignError::AttestationPolicyViolation(
+            "transient quote ak_public_key_sec1_hex does not match public_key.ak_public_key_sec1_hex".to_owned(),
+        ));
+    }
+    let pinned_ak = tq.public_key.to_pinned_ak_key()?;
+    let extra_data = decode_hex_fixed::<32>(&tq.extra_data_hex, "extra_data_hex")?;
+    let _ = verify_tpm2_quote_attestation_struct(
+        &tq.attestation,
+        &pinned_ak,
+        &extra_data,
+        &expected_digest,
+        quote_sel,
+    )?;
+    Ok(expected_digest)
+}
+
+pub fn save_tpm2_pcr_baseline_file(
+    path: &Path,
+    baseline: &Tpm2PcrBaselineV1,
+) -> Result<(), PresignError> {
+    let _ = validate_tpm2_pcr_baseline(baseline)?;
+    let mut bytes = serde_json::to_vec_pretty(baseline)?;
+    bytes.push(b'\n');
+    write_atomic_regular_file(path, &bytes, 0o600)
+}
+
+pub fn load_tpm2_pcr_baseline_file(path: &Path) -> Result<Tpm2PcrBaselineV1, PresignError> {
+    let raw = read_bounded_regular_string(path, MAX_TPM2_FILE_BYTES)?;
+    let parsed: Tpm2PcrBaselineV1 = serde_json::from_str(&raw)?;
+    let _ = validate_tpm2_pcr_baseline(&parsed)?;
+    Ok(parsed)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tpm2PcrPlannedUpdateV1 {
+    pub schema: String,
+    pub evidence_tier: EvidenceTier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    pub pcr_indices: Vec<u8>,
+    pub pcr_mask_hex: String,
+    pub from_pcr_digest_sha256: String,
+    pub to_pcr_digest_sha256: String,
+    pub target_baseline_epoch: u64,
+    pub issued_at_unix: u64,
+    pub expires_at_unix: u64,
+    pub reason: String,
+    pub key_id: String,
+    pub signature_hex: String,
+}
+
+fn validate_pcr_update_reason(reason: &str) -> Result<(), PresignError> {
+    if reason.is_empty() || reason.len() > MAX_PCR_UPDATE_REASON_LEN {
+        return Err(PresignError::InvalidField(format!(
+            "TPM2 PCR planned update reason length must be 1..={MAX_PCR_UPDATE_REASON_LEN}"
+        )));
+    }
+    if reason.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(PresignError::InvalidField(
+            "TPM2 PCR planned update reason must not contain ASCII control characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn push_u32_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), PresignError> {
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| PresignError::InvalidField("canonical field exceeds u32 length".to_owned()))?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// Deterministic domain-separated canonical signing bytes for `Tpm2PcrPlannedUpdateV1`.
+/// Cryptographically binds `evidence_tier`, optional `host_id`, PCR selection, `from`/`to`
+/// digests (rejecting no-op transitions), target epoch, temporal window, reason, and signer key ID.
+pub fn canonical_tpm2_pcr_planned_update_bytes(
+    update: &Tpm2PcrPlannedUpdateV1,
+) -> Result<Vec<u8>, PresignError> {
+    if update.schema != TPM2_PCR_PLANNED_UPDATE_SCHEMA_V1 {
+        return Err(PresignError::InvalidField(format!(
+            "unsupported TPM2 PCR planned update schema: expected {TPM2_PCR_PLANNED_UPDATE_SCHEMA_V1}, got {}",
+            update.schema
+        )));
+    }
+    if update.target_baseline_epoch == 0 {
+        return Err(PresignError::InvalidField(
+            "TPM2 PCR planned update target_baseline_epoch must be >= 1".to_owned(),
+        ));
+    }
+    if update.issued_at_unix == 0 || update.expires_at_unix <= update.issued_at_unix {
+        return Err(PresignError::InvalidTemporalWindow {
+            issued_at_unix: update.issued_at_unix,
+            expires_at_unix: update.expires_at_unix,
+        });
+    }
+    let ttl = update.expires_at_unix - update.issued_at_unix;
+    if ttl > MAX_PCR_UPDATE_TTL_SECS {
+        return Err(PresignError::InvalidField(format!(
+            "TPM2 PCR planned update TTL {ttl}s exceeds maximum {MAX_PCR_UPDATE_TTL_SECS}s"
+        )));
+    }
+    validate_pcr_update_reason(&update.reason)?;
+    validate_key_id(&update.key_id)?;
+    if let Some(ref host_id) = update.host_id {
+        validate_key_id(host_id)?;
+    }
+
+    let mask = decode_hex_fixed::<3>(&update.pcr_mask_hex, "pcr_mask_hex")?;
+    let selection = PcrSelectionSha256::from_mask(mask)?;
+    let expected_indices = selection.selected_indices();
+    if update.pcr_indices != expected_indices {
+        return Err(PresignError::InvalidField(format!(
+            "TPM2 PCR planned update pcr_indices {:?} do not match pcr_mask_hex {}",
+            update.pcr_indices, update.pcr_mask_hex
+        )));
+    }
+    let from_digest =
+        decode_hex_fixed::<32>(&update.from_pcr_digest_sha256, "from_pcr_digest_sha256")?;
+    let to_digest = decode_hex_fixed::<32>(&update.to_pcr_digest_sha256, "to_pcr_digest_sha256")?;
+    if ct_eq_32(&from_digest, &to_digest) {
+        return Err(PresignError::InvalidField(
+            "TPM2 PCR planned update must not be a no-op (from_pcr_digest_sha256 == to_pcr_digest_sha256)".to_owned(),
+        ));
+    }
+
+    let mut out = Vec::with_capacity(320);
+    out.extend_from_slice(TPM2_PCR_UPDATE_DOMAIN_V1);
+    push_u32_len_prefixed(&mut out, update.schema.as_bytes())?;
+    out.push(update.evidence_tier.rank());
+    push_u32_len_prefixed(&mut out, update.evidence_tier.as_str().as_bytes())?;
+    match update.host_id.as_deref() {
+        Some(host_id) => {
+            out.push(1u8);
+            push_u32_len_prefixed(&mut out, host_id.as_bytes())?;
+        }
+        None => {
+            out.push(0u8);
+        }
+    }
+    out.extend_from_slice(&mask);
+    out.push(expected_indices.len() as u8);
+    out.extend_from_slice(&expected_indices);
+    out.extend_from_slice(&from_digest);
+    out.extend_from_slice(&to_digest);
+    out.extend_from_slice(&update.target_baseline_epoch.to_be_bytes());
+    out.extend_from_slice(&update.issued_at_unix.to_be_bytes());
+    out.extend_from_slice(&update.expires_at_unix.to_be_bytes());
+    push_u32_len_prefixed(&mut out, update.reason.as_bytes())?;
+    push_u32_len_prefixed(&mut out, update.key_id.as_bytes())?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sign_tpm2_pcr_planned_update(
+    selection: PcrSelectionSha256,
+    evidence_tier: EvidenceTier,
+    host_id: Option<&str>,
+    from_pcr_digest: &[u8; 32],
+    to_pcr_digest: &[u8; 32],
+    target_baseline_epoch: u64,
+    issued_at_unix: u64,
+    expires_at_unix: u64,
+    reason: &str,
+    authority_key_id: &str,
+    authority_signing_key: &Ed25519SigningKey,
+) -> Result<Tpm2PcrPlannedUpdateV1, PresignError> {
+    let _ = PcrSelectionSha256::from_mask(selection.mask())?;
+    let mut update = Tpm2PcrPlannedUpdateV1 {
+        schema: TPM2_PCR_PLANNED_UPDATE_SCHEMA_V1.to_owned(),
+        evidence_tier,
+        host_id: host_id.map(str::to_owned),
+        pcr_indices: selection.selected_indices(),
+        pcr_mask_hex: encode_hex(&selection.mask()),
+        from_pcr_digest_sha256: encode_hex(from_pcr_digest),
+        to_pcr_digest_sha256: encode_hex(to_pcr_digest),
+        target_baseline_epoch,
+        issued_at_unix,
+        expires_at_unix,
+        reason: reason.to_owned(),
+        key_id: authority_key_id.to_owned(),
+        signature_hex: String::new(),
+    };
+    let canonical = canonical_tpm2_pcr_planned_update_bytes(&update)?;
+    let sig: Ed25519Signature = authority_signing_key.sign(&canonical);
+    update.signature_hex = encode_hex(&sig.to_bytes());
+    Ok(update)
+}
+
+pub fn verify_tpm2_pcr_planned_update(
+    update: &Tpm2PcrPlannedUpdateV1,
+    authority_keys: &[TrustedKey],
+    now_unix: u64,
+) -> Result<(PcrSelectionSha256, [u8; 32], [u8; 32]), PresignError> {
+    let canonical = canonical_tpm2_pcr_planned_update_bytes(update)?;
+    if now_unix < update.issued_at_unix {
+        return Err(PresignError::NotYetValid {
+            now_unix,
+            issued_at_unix: update.issued_at_unix,
+        });
+    }
+    if now_unix >= update.expires_at_unix {
+        return Err(PresignError::Expired {
+            now_unix,
+            expires_at_unix: update.expires_at_unix,
+        });
+    }
+    let authority = authority_keys
+        .iter()
+        .find(|k| k.key_id == update.key_id)
+        .ok_or_else(|| PresignError::UntrustedSigner(update.key_id.clone()))?;
+    let sig_bytes = decode_hex_fixed::<64>(&update.signature_hex, "signature_hex")?;
+    let sig = Ed25519Signature::from_bytes(&sig_bytes);
+    authority
+        .verifying_key
+        .verify_strict(&canonical, &sig)
+        .map_err(|_| PresignError::SignatureInvalid)?;
+
+    let mask = decode_hex_fixed::<3>(&update.pcr_mask_hex, "pcr_mask_hex")?;
+    let selection = PcrSelectionSha256::from_mask(mask)?;
+    let from_digest =
+        decode_hex_fixed::<32>(&update.from_pcr_digest_sha256, "from_pcr_digest_sha256")?;
+    let to_digest = decode_hex_fixed::<32>(&update.to_pcr_digest_sha256, "to_pcr_digest_sha256")?;
+    Ok((selection, from_digest, to_digest))
+}
+
+pub fn save_tpm2_pcr_planned_update_file(
+    path: &Path,
+    update: &Tpm2PcrPlannedUpdateV1,
+) -> Result<(), PresignError> {
+    let _ = canonical_tpm2_pcr_planned_update_bytes(update)?;
+    let _ = decode_hex_fixed::<64>(&update.signature_hex, "signature_hex")?;
+    let mut bytes = serde_json::to_vec_pretty(update)?;
+    bytes.push(b'\n');
+    write_atomic_regular_file(path, &bytes, 0o600)
+}
+
+pub fn load_tpm2_pcr_planned_update_file(
+    path: &Path,
+) -> Result<Tpm2PcrPlannedUpdateV1, PresignError> {
+    let raw = read_bounded_regular_string(path, MAX_TPM2_FILE_BYTES)?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tpm2PcrCheckReport {
+    pub verdict: PcrBaselineVerdict,
+    pub matched: bool,
+    pub drift_detected: bool,
+    pub planned_transition_applied: bool,
+    pub nv_written: bool,
+    pub residual_handles: u32,
+    pub baseline_epoch_before: u64,
+    pub baseline_epoch_after: u64,
+    pub evidence_tier: EvidenceTier,
+    pub pcr_indices: Vec<u8>,
+    pub baseline_digest_sha256: String,
+    pub live_digest_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_baseline: Option<Tpm2PcrBaselineV1>,
+}
+
+/// Capture a live NV-safe transient TPM 2.0 Quote on `transport` (`nv_written=false`,
+/// `residual_handles=0`), evaluate `check_pcr_baseline_or_signed_transition`, and return
+/// a structured `Tpm2PcrCheckReport` (including `updated_baseline` ONLY when
+/// `PcrBaselineVerdict::PlannedTransitionApproved`).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_tpm2_pcr_check(
+    transport: &mut dyn Tpm2Transport,
+    hierarchy: Tpm2TransientHierarchy,
+    extra_data: &[u8; 32],
+    selection: PcrSelectionSha256,
+    baseline: &Tpm2PcrBaselineV1,
+    planned_update: Option<&Tpm2PcrPlannedUpdateV1>,
+    authority_keys: &[TrustedKey],
+    expected_host_id: Option<&str>,
+    now_unix: u64,
+) -> Result<Tpm2PcrCheckReport, PresignError> {
+    if let Some(h) = expected_host_id {
+        validate_key_id(h)?;
+    }
+    let (baseline_sel, baseline_digest) = validate_tpm2_pcr_baseline(baseline)?;
+    let quote = execute_transient_attestation_quote(transport, hierarchy, extra_data, selection)?;
+    let live_digest = decode_hex_fixed::<32>(
+        &quote.expected_pcr_digest_sha256,
+        "expected_pcr_digest_sha256",
+    )?;
+
+    let mut prepared_from = [0u8; 32];
+    let mut prepared_to = [0u8; 32];
+    let mut prepared_mask = [0u8; 3];
+    let mut invalid_detail: Option<String> = None;
+
+    let check_opt = if let Some(u) = planned_update {
+        let prepared_sig_valid = match verify_tpm2_pcr_planned_update(u, authority_keys, now_unix) {
+            Ok((sel, from_d, to_d)) => {
+                prepared_mask = sel.mask();
+                prepared_from = from_d;
+                prepared_to = to_d;
+                true
+            }
+            Err(err) => {
+                invalid_detail = Some(err.to_string());
+                false
+            }
+        };
+        Some(PcrPlannedTransitionCheck {
+            from_digest: &prepared_from,
+            to_digest: &prepared_to,
+            update_mask: prepared_mask,
+            update_tier_rank: u.evidence_tier.rank(),
+            target_epoch: u.target_baseline_epoch,
+            expires_at_unix: u.expires_at_unix,
+            signature_valid: prepared_sig_valid,
+        })
+    } else {
+        None
+    };
+
+    let host_binding_matches = baseline.host_id.as_deref() == expected_host_id
+        && match planned_update {
+            Some(u) => u.host_id.as_deref() == baseline.host_id.as_deref(),
+            None => true,
+        };
+
+    let verdict = check_pcr_baseline_or_signed_transition(
+        baseline_sel.mask(),
+        selection.mask(),
+        &baseline_digest,
+        &live_digest,
+        baseline.baseline_epoch,
+        baseline.evidence_tier.rank(),
+        quote.evidence_tier.rank(),
+        host_binding_matches,
+        baseline.updated_at_unix,
+        now_unix,
+        quote.nv_written,
+        quote.transient_handle_flushed,
+        quote.residual_handles,
+        check_opt,
+    );
+
+    let drift_detected = !ct_eq_32(&baseline_digest, &live_digest);
+    let (baseline_epoch_after, updated_baseline) = match (verdict, planned_update) {
+        (PcrBaselineVerdict::PlannedTransitionApproved, Some(u)) => {
+            let next = Tpm2PcrBaselineV1::from_transient_quote_with_host(
+                &quote,
+                u.target_baseline_epoch,
+                now_unix,
+                baseline.host_id.clone(),
+            )?;
+            (u.target_baseline_epoch, Some(next))
+        }
+        _ => (baseline.baseline_epoch, None),
+    };
+
+    let detail = match verdict {
+        PcrBaselineVerdict::Matched | PcrBaselineVerdict::PlannedTransitionApproved => None,
+        PcrBaselineVerdict::RejectedUnsafeTpmState => Some(format!(
+            "unsafe TPM2 transient state: nv_written={}, transient_flushed={}, residual_handles={}",
+            quote.nv_written, quote.transient_handle_flushed, quote.residual_handles
+        )),
+        PcrBaselineVerdict::RejectedTierDowngrade => Some(format!(
+            "evidence tier downgrade rejected: baseline={} (rank {}) live={} (rank {})",
+            baseline.evidence_tier,
+            baseline.evidence_tier.rank(),
+            quote.evidence_tier,
+            quote.evidence_tier.rank()
+        )),
+        PcrBaselineVerdict::RejectedMaskMismatch => Some(format!(
+            "PCR selection mask mismatch: baseline={} live={}",
+            baseline.pcr_mask_hex,
+            encode_hex(&selection.mask())
+        )),
+        PcrBaselineVerdict::RejectedClockRollback => Some(format!(
+            "wall-clock rollback rejected: now_unix={now_unix} < baseline.updated_at_unix={}",
+            baseline.updated_at_unix
+        )),
+        PcrBaselineVerdict::RejectedHostMismatch => Some(format!(
+            "host_id binding mismatch: baseline={:?} expected={:?} update={:?}",
+            baseline.host_id,
+            expected_host_id,
+            planned_update.and_then(|u| u.host_id.as_deref())
+        )),
+        PcrBaselineVerdict::RejectedUnsignedDrift => {
+            Some("PCR drift detected without a signed planned-update approval".to_owned())
+        }
+        PcrBaselineVerdict::RejectedInvalidTransition => invalid_detail.or_else(|| {
+            Some(
+                "planned PCR update rejected (digest, no-op, tier, mask, monotonic epoch, or expiry invariant violated)"
+                    .to_owned(),
+            )
+        }),
+    };
+
+    Ok(Tpm2PcrCheckReport {
+        verdict,
+        matched: verdict == PcrBaselineVerdict::Matched,
+        drift_detected,
+        planned_transition_applied: verdict == PcrBaselineVerdict::PlannedTransitionApproved,
+        nv_written: quote.nv_written,
+        residual_handles: quote.residual_handles,
+        baseline_epoch_before: baseline.baseline_epoch,
+        baseline_epoch_after,
+        evidence_tier: quote.evidence_tier,
+        pcr_indices: quote.pcr_indices,
+        baseline_digest_sha256: baseline.expected_pcr_digest_sha256.clone(),
+        live_digest_sha256: quote.expected_pcr_digest_sha256,
+        detail,
+        updated_baseline,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3962,5 +4745,50 @@ mod tests {
         assert!(matches!(err, PresignError::AttestationPolicyViolation(_)));
         assert!(err.to_string().contains("moreData=true"));
         assert_eq!(transport.inner.active_transient_handle_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r2a_07_connect_unix_rejects_symlink_ancestor_parent_traversal_and_symlink_leaf() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        let sub_dir = real_dir.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let sock_path = real_dir.join("swtpm.sock");
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+
+        // 1. Symlinked ancestor directory MUST fail closed before UnixStream::connect.
+        let sym_dir = dir.path().join("sym-dir");
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+        let err_sym_anc = SocketTpm2Transport::connect_unix(
+            &sym_dir.join("swtpm.sock"),
+            DEFAULT_TPM2_SOCKET_TIMEOUT_MS,
+        )
+        .err()
+        .expect("symlinked ancestor must be rejected");
+        assert!(matches!(err_sym_anc, PresignError::UnsafeTarget(_)));
+
+        // 2. Parent directory traversal (`..`) MUST fail closed before UnixStream::connect.
+        let traversal_path = sub_dir.join("../swtpm.sock");
+        let err_trav =
+            SocketTpm2Transport::connect_unix(&traversal_path, DEFAULT_TPM2_SOCKET_TIMEOUT_MS)
+                .err()
+                .expect("parent traversal must be rejected");
+        assert!(matches!(err_trav, PresignError::UnsafeTarget(_)));
+
+        // 3. Symlink final component MUST fail closed before UnixStream::connect.
+        let sym_leaf = dir.path().join("leaf.sock");
+        std::os::unix::fs::symlink(&sock_path, &sym_leaf).unwrap();
+        let err_leaf = SocketTpm2Transport::connect_unix(&sym_leaf, DEFAULT_TPM2_SOCKET_TIMEOUT_MS)
+            .err()
+            .expect("symlink leaf must be rejected");
+        assert!(matches!(err_leaf, PresignError::UnsafeTarget(_)));
+
+        // 4. Clean non-symlink socket path succeeds.
+        assert!(
+            SocketTpm2Transport::connect_unix(&sock_path, DEFAULT_TPM2_SOCKET_TIMEOUT_MS).is_ok()
+        );
     }
 }

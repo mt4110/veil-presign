@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 #[cfg(target_os = "macos")]
 const O_NOFOLLOW_FLAG: i32 = 0x0100;
@@ -32,7 +32,9 @@ pub const TRUST_BUNDLE_SCHEMA_V1: &str = "veil-presign.trust-bundle.v1";
 pub const TRUST_BUNDLE_SCHEMA_V2: &str = "veil-presign.trust-bundle.v2";
 pub const TRUST_BUNDLE_DOMAIN_V1: &[u8] = b"VEIL_PRESIGN_TRUST_BUNDLE_V1\0";
 pub const TRUST_BUNDLE_DOMAIN_V2: &[u8] = b"VEIL_PRESIGN_TRUST_BUNDLE_V2\0";
+pub const FLEET_CONVERGENCE_SCHEMA_V1: &str = "veil-presign.fleet-convergence.v1";
 pub const MAX_TRUST_BUNDLE_BYTES: u64 = 1024 * 1024;
+pub const MAX_FLEET_CONVERGENCE_NODES: usize = 16;
 pub const MAX_PURPOSE_SCOPE_LEN: usize = 64;
 pub const MAX_PURPOSE_SCOPES_PER_KEY: usize = 32;
 
@@ -1479,9 +1481,118 @@ pub fn verify_envelope_with_trust_bundle_scoped(
     verify_envelope(envelope, subject_sha256, &effective_opts)
 }
 
-/// Open a regular non-symlink file with preflight `symlink_metadata`, `O_NOFOLLOW | O_NONBLOCK`,
-/// and bounded byte limit so FIFOs and symlinks fail closed without blocking (R1-11, R2A-11).
+#[cfg(target_os = "macos")]
+fn is_macos_standard_root_symlink(prefix: &Path) -> bool {
+    let expected_target = match prefix.to_str() {
+        Some("/tmp") => Path::new("private/tmp"),
+        Some("/var") => Path::new("private/var"),
+        Some("/etc") => Path::new("private/etc"),
+        _ => return false,
+    };
+    fs::read_link(prefix)
+        .map(|target| target == expected_target)
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_macos_standard_root_symlink(_prefix: &Path) -> bool {
+    false
+}
+
+/// Pure-Rust fail-closed path guard rejecting parent directory traversal (`..`) and any
+/// symlink component along the path prefix (except macOS's standard root system symlinks
+/// `/tmp -> private/tmp`, `/var -> private/var`, `/etc -> private/etc`).
+pub fn reject_symlink_ancestors_and_parent_traversal(path: &Path) -> Result<(), PresignError> {
+    if path.as_os_str().is_empty() {
+        return Err(PresignError::UnsafeTarget(
+            "target path must not be empty".to_owned(),
+        ));
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(PresignError::UnsafeTarget(format!(
+                "parent directory traversal ('..') rejected in path: {}",
+                path.display()
+            )));
+        }
+    }
+    let mut prefix = PathBuf::new();
+    for comp in path.components() {
+        prefix.push(comp.as_os_str());
+        if matches!(
+            comp,
+            Component::RootDir | Component::Prefix(_) | Component::CurDir
+        ) {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && !is_macos_standard_root_symlink(&prefix) {
+                    return Err(PresignError::UnsafeTarget(format!(
+                        "symlink component rejected in path {}: {}",
+                        path.display(),
+                        prefix.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Canonicalize the deepest existing ancestor of `path` and re-append any remaining
+/// non-existent components so duplicate path aliasing can be detected even before creation.
+fn canonical_parent_and_filename(path: &Path) -> Result<PathBuf, PresignError> {
+    let file_name = path.file_name().ok_or_else(|| {
+        PresignError::UnsafeTarget(format!(
+            "target path has no valid file name: {}",
+            path.display()
+        ))
+    })?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Ok(canon_parent) = fs::canonicalize(parent) {
+        return Ok(canon_parent.join(file_name));
+    }
+    let mut tail = vec![file_name.to_os_string()];
+    let mut cursor = parent;
+    loop {
+        if let Ok(canon) = fs::canonicalize(cursor) {
+            let mut out = canon;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return Ok(out);
+        }
+        match (cursor.parent(), cursor.file_name()) {
+            (Some(p), Some(seg)) => {
+                tail.push(seg.to_os_string());
+                cursor = if p.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    p
+                };
+            }
+            _ => {
+                let mut out = PathBuf::from(cursor);
+                for seg in tail.into_iter().rev() {
+                    out.push(seg);
+                }
+                return Ok(out);
+            }
+        }
+    }
+}
+
+/// Open a regular non-symlink file with ancestor symlink/traversal rejection, preflight
+/// `symlink_metadata`, `O_NOFOLLOW | O_NONBLOCK`, and bounded byte limit so FIFOs and
+/// symlinks fail closed without blocking (R1-07, R1-11, R2A-11).
 pub fn read_bounded_regular_string(path: &Path, max_bytes: u64) -> Result<String, PresignError> {
+    reject_symlink_ancestors_and_parent_traversal(path)?;
     let pre_meta = fs::symlink_metadata(path)?;
     if pre_meta.file_type().is_symlink() || !pre_meta.file_type().is_file() {
         return Err(PresignError::UnsafeTarget(format!(
@@ -1518,9 +1629,9 @@ pub fn load_trust_bundle_file(path: &Path) -> Result<KeyTrustBundleV1, PresignEr
     Ok(serde_json::from_str(&raw)?)
 }
 
-/// Atomically persist bytes to a regular non-symlink target using a CSPRNG sibling temp file,
-/// `create_new(true)`, `O_NOFOLLOW`, explicit Unix mode (`0o600`/`0o644`), parent/target
-/// non-symlink checks, `sync_all`, and `fs::rename`.
+/// Atomically persist bytes to a regular non-symlink target using ancestor symlink/traversal
+/// rejection, a CSPRNG sibling temp file, `create_new(true)`, `O_NOFOLLOW`, explicit Unix
+/// mode (`0o600`/`0o644`), parent/target non-symlink checks, `sync_all`, and `fs::rename`.
 pub fn write_atomic_regular_file(
     path: &Path,
     bytes: &[u8],
@@ -1529,6 +1640,7 @@ pub fn write_atomic_regular_file(
     #[cfg(not(unix))]
     let _ = unix_mode;
 
+    reject_symlink_ancestors_and_parent_traversal(path)?;
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -1595,6 +1707,467 @@ pub fn save_trust_bundle_file(path: &Path, bundle: &KeyTrustBundleV1) -> Result<
     let mut bytes = serde_json::to_vec_pretty(bundle)?;
     bytes.push(b'\n');
     write_atomic_regular_file(path, &bytes, 0o600)
+}
+
+// ============================================================================
+// 4-Node Key Rotation & Revocation Convergence Automation (Lv 83)
+// ============================================================================
+
+/// Shared pure Kani-verifiable production decision gate for per-node fleet convergence.
+///
+/// Called directly by BOTH `evaluate_fleet_bundle_convergence` and
+/// `check_multinode_convergence_step` (zero dead/shadow verification code):
+/// - `authority_epoch >= 1`
+/// - `node_epoch == authority_epoch` (no stale or ahead/divergent node)
+/// - `bundle_updated_at_unix > 0 && bundle_updated_at_unix <= now_unix` (no zero/future bundle clock)
+/// - `node_last_sync_unix > 0 && node_last_sync_unix <= now_unix` (no zero/future sync clock)
+/// - When `max_offline_staleness_secs` is `Some(max_s)`:
+///   `now_unix - node_last_sync_unix <= max_s` AND `now_unix - bundle_updated_at_unix <= max_s`
+/// - `!revoked_device_still_active` (Kill-Switch revocation converged)
+pub fn check_fleet_node_convergence_gate(
+    authority_epoch: u64,
+    node_epoch: u64,
+    node_last_sync_unix: u64,
+    now_unix: u64,
+    max_offline_staleness_secs: Option<u64>,
+    bundle_updated_at_unix: u64,
+    revoked_device_still_active: bool,
+) -> Result<(), &'static str> {
+    if authority_epoch < 1 {
+        return Err("authority_epoch must be >= 1");
+    }
+    if node_epoch != authority_epoch {
+        return Err("node_epoch diverges from authority_epoch");
+    }
+    if bundle_updated_at_unix == 0 || bundle_updated_at_unix > now_unix {
+        return Err("bundle_updated_at_unix is zero or ahead of now_unix");
+    }
+    if node_last_sync_unix == 0 || node_last_sync_unix > now_unix {
+        return Err("node_last_sync_unix is zero or ahead of now_unix");
+    }
+    if let Some(max_s) = max_offline_staleness_secs {
+        if now_unix - node_last_sync_unix > max_s {
+            return Err("node offline bundle exceeds max_offline_staleness_secs");
+        }
+        if now_unix - bundle_updated_at_unix > max_s {
+            return Err("bundle updated_at_unix exceeds max_offline_staleness_secs");
+        }
+    }
+    if revoked_device_still_active {
+        return Err("revoked device still present in active_keys");
+    }
+    Ok(())
+}
+
+/// Pure Kani-verifiable 4-node convergence check delegating each node directly to
+/// `check_fleet_node_convergence_gate`.
+pub fn check_multinode_convergence_step(
+    authority_epoch: u64,
+    node_epochs: &[u64; 4],
+    node_last_sync_unix: &[u64; 4],
+    now_unix: u64,
+    max_offline_staleness_secs: u64,
+    revoked_device_present_in_active: &[bool; 4],
+) -> Result<(), &'static str> {
+    let mut i = 0;
+    while i < 4 {
+        check_fleet_node_convergence_gate(
+            authority_epoch,
+            node_epochs[i],
+            node_last_sync_unix[i],
+            now_unix,
+            Some(max_offline_staleness_secs),
+            node_last_sync_unix[i],
+            revoked_device_present_in_active[i],
+        )?;
+        i += 1;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetNodeBundleInput {
+    pub node_id: String,
+    pub bundle_path: PathBuf,
+    pub last_sync_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetNodeConvergenceReport {
+    pub node_id: String,
+    pub bundle_path: String,
+    pub verified: bool,
+    pub epoch_before: Option<u64>,
+    pub epoch_after: Option<u64>,
+    pub sha256_before: Option<String>,
+    pub sha256_after: Option<String>,
+    pub sha256_matches_authority: bool,
+    pub stale_secs: Option<u64>,
+    pub staleness_ok: bool,
+    pub revocations_converged: bool,
+    pub synced: bool,
+    pub rollback_rejected: bool,
+    pub converged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetConvergenceReport {
+    pub schema: String,
+    pub authority_epoch: u64,
+    pub authority_bundle_sha256: String,
+    pub now_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_offline_staleness_secs: Option<u64>,
+    pub required_revoked_devices: Vec<String>,
+    pub node_count: usize,
+    pub synced_count: usize,
+    pub converged_count: usize,
+    pub converged: bool,
+    pub nodes: Vec<FleetNodeConvergenceReport>,
+}
+
+fn bundle_satisfies_required_revocations(
+    bundle: &KeyTrustBundleV1,
+    required_revoked_devices: &[String],
+) -> bool {
+    // General invariant: no device-level revoked device may remain in active_keys.
+    for rev in &bundle.revocations {
+        if rev.scope == RevocationScope::Device
+            && bundle
+                .active_keys
+                .iter()
+                .any(|k| k.device_id == rev.device_id)
+        {
+            return false;
+        }
+    }
+    // Required revocations must be explicitly recorded at Device scope and absent from active_keys.
+    for req_dev in required_revoked_devices {
+        let recorded = bundle
+            .revocations
+            .iter()
+            .any(|r| r.scope == RevocationScope::Device && r.device_id == *req_dev);
+        let active_present = bundle.active_keys.iter().any(|k| k.device_id == *req_dev);
+        if !recorded || active_present {
+            return false;
+        }
+    }
+    true
+}
+
+/// Evaluate (and optionally atomically converge) trust bundles across a fleet of `1..=16` nodes
+/// against a cryptographically verified root authority bundle.
+///
+/// Pre-validates `auth_bundle` against `max_offline_staleness_secs` and `required_revoked_devices`,
+/// rejects symlink ancestors / `..` traversal and duplicate node bundle paths (canonical path +
+/// Unix `(dev, ino)`), and verifies every node input BEFORE mutating any file on disk. If any
+/// pre-validation gate fails, ZERO files are written and `converged` is `false`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_fleet_bundle_convergence(
+    authority_bundle_path: &Path,
+    authority_keys: &[TrustedKey],
+    nodes: &[FleetNodeBundleInput],
+    now_unix: u64,
+    max_offline_staleness_secs: Option<u64>,
+    required_revoked_devices: &[String],
+    sync_to_latest: bool,
+) -> Result<FleetConvergenceReport, PresignError> {
+    if nodes.is_empty() || nodes.len() > MAX_FLEET_CONVERGENCE_NODES {
+        return Err(PresignError::InvalidField(format!(
+            "fleet convergence node count must be 1..={MAX_FLEET_CONVERGENCE_NODES}, got {}",
+            nodes.len()
+        )));
+    }
+    reject_symlink_ancestors_and_parent_traversal(authority_bundle_path)?;
+    let auth_meta = fs::symlink_metadata(authority_bundle_path)?;
+    if auth_meta.file_type().is_symlink() || !auth_meta.file_type().is_file() {
+        return Err(PresignError::UnsafeTarget(format!(
+            "authority trust bundle must be a regular non-symlink file: {}",
+            authority_bundle_path.display()
+        )));
+    }
+    let auth_canon_path = canonical_parent_and_filename(authority_bundle_path)?;
+
+    let mut seen_nodes = HashSet::with_capacity(nodes.len());
+    let mut seen_canon_paths = HashSet::with_capacity(nodes.len() + 1);
+    seen_canon_paths.insert(auth_canon_path);
+    #[cfg(unix)]
+    let mut seen_dev_inos: HashSet<(u64, u64)> = HashSet::with_capacity(nodes.len() + 1);
+    #[cfg(unix)]
+    seen_dev_inos.insert((auth_meta.dev(), auth_meta.ino()));
+
+    for node in nodes {
+        validate_key_id(&node.node_id)?;
+        if !seen_nodes.insert(node.node_id.clone()) {
+            return Err(PresignError::InvalidField(format!(
+                "duplicate fleet node_id: {}",
+                node.node_id
+            )));
+        }
+        reject_symlink_ancestors_and_parent_traversal(&node.bundle_path)?;
+        let canon_path = canonical_parent_and_filename(&node.bundle_path)?;
+        if !seen_canon_paths.insert(canon_path) {
+            return Err(PresignError::UnsafeTarget(format!(
+                "duplicate or authority-aliased fleet node bundle path: {}",
+                node.bundle_path.display()
+            )));
+        }
+        match fs::symlink_metadata(&node.bundle_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(PresignError::UnsafeTarget(format!(
+                        "fleet node bundle must be a regular non-symlink file: {}",
+                        node.bundle_path.display()
+                    )));
+                }
+                #[cfg(unix)]
+                if !seen_dev_inos.insert((meta.dev(), meta.ino())) {
+                    return Err(PresignError::UnsafeTarget(format!(
+                        "duplicate or authority-aliased fleet node bundle inode (dev={}, ino={}): {}",
+                        meta.dev(),
+                        meta.ino(),
+                        node.bundle_path.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    for dev_id in required_revoked_devices {
+        validate_key_id(dev_id)?;
+    }
+
+    let auth_bundle = load_trust_bundle_file(authority_bundle_path)?;
+    let auth_rep = verify_trust_bundle(&auth_bundle, authority_keys, 1)?;
+    if auth_bundle.updated_at_unix == 0 || now_unix < auth_bundle.updated_at_unix {
+        return Err(PresignError::InvalidField(format!(
+            "authority trust bundle clock invalid or rollback: now_unix={now_unix}, authority.updated_at_unix={}",
+            auth_bundle.updated_at_unix
+        )));
+    }
+
+    // Phase 1: Pre-load & verify every node bundle and pre-validate authority freshness &
+    // required revocations BEFORE mutating any node bundle file on disk (R1-07).
+    let auth_revocations_ok =
+        bundle_satisfies_required_revocations(&auth_bundle, required_revoked_devices);
+    let auth_gate_ok = check_fleet_node_convergence_gate(
+        auth_bundle.bundle_epoch,
+        auth_bundle.bundle_epoch,
+        auth_bundle.updated_at_unix,
+        now_unix,
+        max_offline_staleness_secs,
+        auth_bundle.updated_at_unix,
+        !auth_revocations_ok,
+    )
+    .is_ok();
+
+    let mut preloaded = Vec::with_capacity(nodes.len());
+    let mut all_nodes_sync_eligible = true;
+    for node in nodes {
+        let loaded_res = load_trust_bundle_file(&node.bundle_path)
+            .and_then(|b| verify_trust_bundle(&b, authority_keys, 1).map(|r| (b, r)));
+        match &loaded_res {
+            Ok((nb, nr)) => {
+                if nb.bundle_epoch > auth_bundle.bundle_epoch {
+                    all_nodes_sync_eligible = false;
+                } else if nb.bundle_epoch == auth_bundle.bundle_epoch {
+                    if nr.bundle_sha256 != auth_rep.bundle_sha256 {
+                        all_nodes_sync_eligible = false;
+                    } else {
+                        let effective_last_sync_unix =
+                            node.last_sync_unix.unwrap_or(nb.updated_at_unix);
+                        let node_revocations_ok =
+                            bundle_satisfies_required_revocations(nb, required_revoked_devices);
+                        if check_fleet_node_convergence_gate(
+                            auth_bundle.bundle_epoch,
+                            nb.bundle_epoch,
+                            effective_last_sync_unix,
+                            now_unix,
+                            max_offline_staleness_secs,
+                            nb.updated_at_unix,
+                            !node_revocations_ok,
+                        )
+                        .is_err()
+                        {
+                            all_nodes_sync_eligible = false;
+                        }
+                    }
+                }
+                if let Some(ts) = node.last_sync_unix {
+                    if ts == 0 || ts > now_unix {
+                        all_nodes_sync_eligible = false;
+                    }
+                }
+            }
+            Err(_) => {
+                all_nodes_sync_eligible = false;
+            }
+        }
+        preloaded.push(loaded_res);
+    }
+
+    let allow_writes = sync_to_latest && auth_gate_ok && all_nodes_sync_eligible;
+
+    let mut node_reports = Vec::with_capacity(nodes.len());
+    let mut synced_count = 0usize;
+    let mut converged_count = 0usize;
+
+    for (node, loaded_res) in nodes.iter().zip(preloaded) {
+        let bundle_path_str = node.bundle_path.display().to_string();
+        let (node_bundle, node_rep) = match loaded_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                node_reports.push(FleetNodeConvergenceReport {
+                    node_id: node.node_id.clone(),
+                    bundle_path: bundle_path_str,
+                    verified: false,
+                    epoch_before: None,
+                    epoch_after: None,
+                    sha256_before: None,
+                    sha256_after: None,
+                    sha256_matches_authority: false,
+                    stale_secs: None,
+                    staleness_ok: false,
+                    revocations_converged: false,
+                    synced: false,
+                    rollback_rejected: false,
+                    converged: false,
+                    error: Some(err.to_string()),
+                });
+                continue;
+            }
+        };
+
+        let epoch_before = node_bundle.bundle_epoch;
+        let sha256_before = node_rep.bundle_sha256.clone();
+
+        let mut effective_bundle = node_bundle;
+        let mut effective_sha256 = node_rep.bundle_sha256;
+        let mut synced = false;
+        let mut rollback_rejected = false;
+        let mut error_msg: Option<String> = None;
+
+        if effective_bundle.bundle_epoch > auth_bundle.bundle_epoch {
+            rollback_rejected = true;
+            error_msg = Some(format!(
+                "rollback rejected: node epoch {} > authority epoch {}",
+                effective_bundle.bundle_epoch, auth_bundle.bundle_epoch
+            ));
+        } else if effective_bundle.bundle_epoch < auth_bundle.bundle_epoch {
+            if allow_writes {
+                save_trust_bundle_file(&node.bundle_path, &auth_bundle)?;
+                effective_bundle = auth_bundle.clone();
+                effective_sha256 = auth_rep.bundle_sha256.clone();
+                synced = true;
+                synced_count += 1;
+            } else if sync_to_latest {
+                error_msg = Some(if !auth_revocations_ok {
+                    "sync aborted before writes: authority bundle does not satisfy required_revoked_devices".to_owned()
+                } else if !auth_gate_ok {
+                    "sync aborted before writes: authority bundle failed offline staleness pre-validation".to_owned()
+                } else {
+                    "sync aborted before writes: fleet pre-validation failed on one or more nodes"
+                        .to_owned()
+                });
+            } else {
+                error_msg = Some(format!(
+                    "stale node bundle: node epoch {} < authority epoch {}",
+                    effective_bundle.bundle_epoch, auth_bundle.bundle_epoch
+                ));
+            }
+        } else if effective_sha256 != auth_rep.bundle_sha256 {
+            error_msg = Some(format!(
+                "bundle digest equivocation at epoch {}: node sha256={} != authority sha256={}",
+                effective_bundle.bundle_epoch, effective_sha256, auth_rep.bundle_sha256
+            ));
+        }
+
+        let sha256_matches_authority = effective_sha256 == auth_rep.bundle_sha256;
+        let effective_last_sync_unix = if synced {
+            effective_bundle.updated_at_unix
+        } else {
+            node.last_sync_unix
+                .unwrap_or(effective_bundle.updated_at_unix)
+        };
+
+        let revocations_converged =
+            bundle_satisfies_required_revocations(&effective_bundle, required_revoked_devices);
+
+        let gate_res = check_fleet_node_convergence_gate(
+            auth_bundle.bundle_epoch,
+            effective_bundle.bundle_epoch,
+            effective_last_sync_unix,
+            now_unix,
+            max_offline_staleness_secs,
+            effective_bundle.updated_at_unix,
+            !revocations_converged,
+        );
+
+        let (stale_secs, staleness_ok) = if effective_bundle.updated_at_unix > 0
+            && effective_bundle.updated_at_unix <= now_unix
+            && effective_last_sync_unix > 0
+            && effective_last_sync_unix <= now_unix
+        {
+            let elapsed = (now_unix - effective_last_sync_unix)
+                .max(now_unix - effective_bundle.updated_at_unix);
+            let ok = match max_offline_staleness_secs {
+                Some(max_s) => elapsed <= max_s,
+                None => true,
+            };
+            (Some(elapsed), ok)
+        } else {
+            (None, false)
+        };
+
+        if let Err(gate_err) = gate_res {
+            if error_msg.is_none() {
+                error_msg = Some(gate_err.to_owned());
+            }
+        }
+
+        let node_converged = !rollback_rejected && sha256_matches_authority && gate_res.is_ok();
+
+        if node_converged {
+            converged_count += 1;
+        }
+
+        node_reports.push(FleetNodeConvergenceReport {
+            node_id: node.node_id.clone(),
+            bundle_path: bundle_path_str,
+            verified: true,
+            epoch_before: Some(epoch_before),
+            epoch_after: Some(effective_bundle.bundle_epoch),
+            sha256_before: Some(sha256_before),
+            sha256_after: Some(effective_sha256),
+            sha256_matches_authority,
+            stale_secs,
+            staleness_ok,
+            revocations_converged,
+            synced,
+            rollback_rejected,
+            converged: node_converged,
+            error: error_msg,
+        });
+    }
+
+    let all_converged = converged_count == nodes.len();
+
+    Ok(FleetConvergenceReport {
+        schema: FLEET_CONVERGENCE_SCHEMA_V1.to_owned(),
+        authority_epoch: auth_bundle.bundle_epoch,
+        authority_bundle_sha256: auth_rep.bundle_sha256,
+        now_unix,
+        max_offline_staleness_secs,
+        required_revoked_devices: required_revoked_devices.to_vec(),
+        node_count: nodes.len(),
+        synced_count,
+        converged_count,
+        converged: all_converged,
+        nodes: node_reports,
+    })
 }
 
 #[cfg(test)]

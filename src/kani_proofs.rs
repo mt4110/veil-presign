@@ -9,8 +9,9 @@ use crate::canonical::{
     CanonicalHeaderBuf, CANONICAL_HEADER_CAPACITY, DOMAIN_PREFIX, MAX_KEY_ID_LEN,
 };
 use crate::rotation::{
-    advance_bundle_epoch, check_bundle_epoch_monotonic, check_managed_key_temporal_window,
-    check_offline_sync_gate, check_revocation_precedence_bytes, compute_effective_expiry_unix,
+    advance_bundle_epoch, check_bundle_epoch_monotonic, check_fleet_node_convergence_gate,
+    check_managed_key_temporal_window, check_multinode_convergence_step, check_offline_sync_gate,
+    check_revocation_precedence_bytes, compute_effective_expiry_unix,
     compute_rotated_grace_until_unix, is_strictly_ascending_scope_bytes,
     is_valid_purpose_scope_byte, parse_trust_bundle_schema_bytes, scope_bytes_eq,
     select_next_trust_bundle_schema, validate_canonical_purpose_scopes_bytes,
@@ -21,7 +22,8 @@ use crate::rotation::{
     MAX_PURPOSE_SCOPE_LEN, TRUST_BUNDLE_SCHEMA_V1, TRUST_BUNDLE_SCHEMA_V2,
 };
 use crate::tpm2_protocol::{
-    is_nv_safe_tpm2_command, validate_sign_handle, validate_transient_handle,
+    check_pcr_baseline_or_signed_transition, is_nv_safe_tpm2_command, validate_pcr_selection_mask,
+    validate_sign_handle, validate_transient_handle, PcrBaselineVerdict, PcrPlannedTransitionCheck,
     DEFAULT_TPM2_PERSISTENT_AK_HANDLE, TPM2_CC_CREATE_PRIMARY, TPM2_CC_FLUSH_CONTEXT,
     TPM2_CC_GET_CAPABILITY, TPM2_CC_PCR_READ, TPM2_CC_QUOTE, TPM2_CC_READ_PUBLIC,
     TPM_HT_PERSISTENT_MAX, TPM_HT_PERSISTENT_MIN, TPM_HT_TRANSIENT_MAX, TPM_HT_TRANSIENT_MIN,
@@ -881,4 +883,229 @@ fn proof_prod_tpm2_validate_transient_handle_strict_range() {
     // `validate_sign_handle` accepts strictly transient OR persistent handles.
     let in_persistent = handle >= TPM_HT_PERSISTENT_MIN && handle <= TPM_HT_PERSISTENT_MAX;
     assert!(validate_sign_handle(handle).is_ok() == (in_transient || in_persistent));
+}
+
+/// Proof 17: Production `check_pcr_baseline_or_signed_transition` is strictly fail-closed on
+/// unsafe TPM2 transient state (`nv_written`, unflushed transient handle, or residual handles),
+/// evidence-tier downgrade or invalid rank (`!(1..=3)`), empty/mismatched PCR masks,
+/// wall-clock rollback (`now_unix < baseline_updated_at_unix`), host-binding mismatch,
+/// unsigned PCR drift, and any invalid planned transition (including tampered/expired/no-op
+/// planned updates even when `baseline_digest == live_digest`).
+#[kani::proof]
+fn proof_prod_tpm2_pcr_baseline_and_signed_transition_fail_closed() {
+    let baseline_mask: [u8; 3] = kani::any();
+    let live_mask: [u8; 3] = kani::any();
+    let baseline_digest: [u8; 32] = kani::any();
+    let live_digest: [u8; 32] = kani::any();
+    let baseline_epoch: u64 = kani::any();
+    let baseline_tier_rank: u8 = kani::any();
+    let live_tier_rank: u8 = kani::any();
+    let host_binding_matches: bool = kani::any();
+    let baseline_updated_at_unix: u64 = kani::any();
+    let now_unix: u64 = kani::any();
+    let nv_written: bool = kani::any();
+    let transient_flushed: bool = kani::any();
+    let residual_handles: u32 = kani::any();
+
+    let has_update: bool = kani::any();
+    let from_digest: [u8; 32] = kani::any();
+    let to_digest: [u8; 32] = kani::any();
+    let update_mask: [u8; 3] = kani::any();
+    let update_tier_rank: u8 = kani::any();
+    let target_epoch: u64 = kani::any();
+    let expires_at_unix: u64 = kani::any();
+    let signature_valid: bool = kani::any();
+
+    let planned = if has_update {
+        Some(PcrPlannedTransitionCheck {
+            from_digest: &from_digest,
+            to_digest: &to_digest,
+            update_mask,
+            update_tier_rank,
+            target_epoch,
+            expires_at_unix,
+            signature_valid,
+        })
+    } else {
+        None
+    };
+
+    let verdict = check_pcr_baseline_or_signed_transition(
+        baseline_mask,
+        live_mask,
+        &baseline_digest,
+        &live_digest,
+        baseline_epoch,
+        baseline_tier_rank,
+        live_tier_rank,
+        host_binding_matches,
+        baseline_updated_at_unix,
+        now_unix,
+        nv_written,
+        transient_flushed,
+        residual_handles,
+        planned,
+    );
+
+    let expected = if nv_written || !transient_flushed || residual_handles != 0 {
+        PcrBaselineVerdict::RejectedUnsafeTpmState
+    } else if !(1..=3).contains(&baseline_tier_rank)
+        || !(1..=3).contains(&live_tier_rank)
+        || live_tier_rank > baseline_tier_rank
+    {
+        PcrBaselineVerdict::RejectedTierDowngrade
+    } else if live_mask != baseline_mask || live_mask == [0, 0, 0] {
+        PcrBaselineVerdict::RejectedMaskMismatch
+    } else if now_unix < baseline_updated_at_unix {
+        PcrBaselineVerdict::RejectedClockRollback
+    } else if !host_binding_matches {
+        PcrBaselineVerdict::RejectedHostMismatch
+    } else if !has_update {
+        if baseline_epoch == 0 {
+            PcrBaselineVerdict::RejectedInvalidTransition
+        } else if baseline_digest == live_digest {
+            PcrBaselineVerdict::Matched
+        } else {
+            PcrBaselineVerdict::RejectedUnsignedDrift
+        }
+    } else if !(1..=3).contains(&update_tier_rank) || update_tier_rank > baseline_tier_rank {
+        PcrBaselineVerdict::RejectedTierDowngrade
+    } else if signature_valid
+        && baseline_epoch > 0
+        && update_tier_rank == live_tier_rank
+        && update_tier_rank <= baseline_tier_rank
+        && update_mask == baseline_mask
+        && from_digest != to_digest
+        && from_digest == baseline_digest
+        && to_digest == live_digest
+        && target_epoch > baseline_epoch
+        && now_unix < expires_at_unix
+    {
+        PcrBaselineVerdict::PlannedTransitionApproved
+    } else {
+        PcrBaselineVerdict::RejectedInvalidTransition
+    };
+
+    assert!(verdict == expected);
+
+    // Core safety guarantees: tier downgrade, clock rollback, host mismatch, and tampered/no-op
+    // planned updates are mathematically unreachable for any accepted verdict.
+    if verdict.is_accepted() {
+        assert!(!nv_written && transient_flushed && residual_handles == 0);
+        assert!((1..=3).contains(&baseline_tier_rank));
+        assert!((1..=3).contains(&live_tier_rank));
+        assert!(live_tier_rank <= baseline_tier_rank);
+        assert!(live_mask == baseline_mask && live_mask != [0, 0, 0]);
+        assert!(now_unix >= baseline_updated_at_unix);
+        assert!(host_binding_matches);
+        assert!(baseline_epoch > 0);
+        if has_update {
+            assert!(verdict == PcrBaselineVerdict::PlannedTransitionApproved);
+            assert!(signature_valid);
+            assert!(update_tier_rank == live_tier_rank && update_tier_rank <= baseline_tier_rank);
+            assert!(from_digest != to_digest);
+            assert!(from_digest == baseline_digest && to_digest == live_digest);
+            assert!(baseline_digest != live_digest);
+            assert!(update_mask == baseline_mask);
+            assert!(target_epoch > baseline_epoch);
+            assert!(now_unix < expires_at_unix);
+        } else {
+            assert!(verdict == PcrBaselineVerdict::Matched);
+            assert!(baseline_digest == live_digest);
+        }
+    }
+}
+
+/// Proof 18: Production `check_fleet_node_convergence_gate` and `check_multinode_convergence_step`
+/// strictly enforce monotonic epoch equality (`>= 1`), non-zero bounded offline sync and bundle
+/// freshness (`<= max_offline_staleness_secs`), no clock rollback (`last_sync <= now_unix` and
+/// `bundle_updated_at_unix <= now_unix`), and zero active revoked devices (zero dead/shadow code).
+#[kani::proof]
+fn proof_prod_multinode_convergence_monotonic_and_revocation() {
+    // 1. Direct verification of the shared per-node production decision gate used by
+    //    `evaluate_fleet_bundle_convergence` (with optional staleness bound and distinct
+    //    `node_last_sync_unix` vs `bundle_updated_at_unix`).
+    let g_auth_epoch: u64 = kani::any();
+    let g_node_epoch: u64 = kani::any();
+    let g_last_sync: u64 = kani::any();
+    let g_now: u64 = kani::any();
+    let g_has_max: bool = kani::any();
+    let g_max_val: u64 = kani::any();
+    let g_max_opt = if g_has_max { Some(g_max_val) } else { None };
+    let g_bundle_updated: u64 = kani::any();
+    let g_revoked_active: bool = kani::any();
+
+    let gate_res = check_fleet_node_convergence_gate(
+        g_auth_epoch,
+        g_node_epoch,
+        g_last_sync,
+        g_now,
+        g_max_opt,
+        g_bundle_updated,
+        g_revoked_active,
+    );
+
+    let gate_expected_ok = g_auth_epoch >= 1
+        && g_node_epoch == g_auth_epoch
+        && g_bundle_updated > 0
+        && g_bundle_updated <= g_now
+        && g_last_sync > 0
+        && g_last_sync <= g_now
+        && (!g_has_max
+            || ((g_now - g_last_sync) <= g_max_val && (g_now - g_bundle_updated) <= g_max_val))
+        && !g_revoked_active;
+    assert!(gate_res.is_ok() == gate_expected_ok);
+
+    // 2. 4-node fleet convergence step delegating through `check_fleet_node_convergence_gate`.
+    let authority_epoch: u64 = kani::any();
+    let node_epochs: [u64; 4] = kani::any();
+    let node_last_sync_unix: [u64; 4] = kani::any();
+    let now_unix: u64 = kani::any();
+    let max_offline_staleness_secs: u64 = kani::any();
+    let revoked_device_present_in_active: [bool; 4] = kani::any();
+
+    let res = check_multinode_convergence_step(
+        authority_epoch,
+        &node_epochs,
+        &node_last_sync_unix,
+        now_unix,
+        max_offline_staleness_secs,
+        &revoked_device_present_in_active,
+    );
+
+    let mut expected_ok = authority_epoch >= 1;
+    let mut i = 0;
+    while i < 4 {
+        let node_ok = node_epochs[i] == authority_epoch
+            && node_last_sync_unix[i] > 0
+            && node_last_sync_unix[i] <= now_unix
+            && (now_unix - node_last_sync_unix[i]) <= max_offline_staleness_secs
+            && !revoked_device_present_in_active[i];
+        if !node_ok {
+            expected_ok = false;
+        }
+        i += 1;
+    }
+
+    assert!(res.is_ok() == expected_ok);
+}
+
+/// Proof 19: Production `validate_pcr_selection_mask` strictly rejects `[0, 0, 0]` and returns
+/// the exact count of selected SHA-256 PCRs (`1..=24`) for every non-empty 3-byte mask.
+#[kani::proof]
+fn proof_prod_tpm2_pcr_selection_mask_bounds() {
+    let mask: [u8; 3] = kani::any();
+    let res = validate_pcr_selection_mask(mask);
+
+    if mask == [0, 0, 0] {
+        assert!(res.is_err());
+    } else {
+        let expected_count =
+            (mask[0].count_ones() + mask[1].count_ones() + mask[2].count_ones()) as u8;
+        assert!(matches!(res, Ok(c) if c == expected_count && (1..=24).contains(&c)));
+    }
+
+    assert!(validate_pcr_selection_mask([0, 0, 0]).is_err());
+    assert!(validate_pcr_selection_mask([0x01, 0x00, 0x00]) == Ok(1));
+    assert!(validate_pcr_selection_mask([0xFF, 0xFF, 0xFF]) == Ok(24));
 }

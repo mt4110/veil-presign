@@ -2,6 +2,7 @@
 #![deny(clippy::all)]
 
 use clap::{Parser, Subcommand};
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -9,26 +10,31 @@ use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 use veil_presign::rotation::{
-    init_trust_bundle, load_trust_bundle_file, normalize_purpose_scopes, revoke_device_key,
-    rotate_device_key, save_trust_bundle_file, verify_envelope_with_trust_bundle_scoped,
-    verify_trust_bundle, write_atomic_regular_file, ManagedDeviceKey, OfflineSyncPolicy,
+    evaluate_fleet_bundle_convergence, init_trust_bundle, load_trust_bundle_file,
+    normalize_purpose_scopes, revoke_device_key, rotate_device_key, save_trust_bundle_file,
+    verify_envelope_with_trust_bundle_scoped, verify_trust_bundle, write_atomic_regular_file,
+    FleetNodeBundleInput, ManagedDeviceKey, OfflineSyncPolicy,
 };
 use veil_presign::{
-    decode_hex_fixed, encode_hex, exec_verified_command, execute_transient_attestation_quote,
-    generate_keypair, handle_stdio_signer_request, hash_file_pinned, load_fido2_assertion_file,
-    load_fido2_public_key_file, load_linux_hw_public_key_file, load_public_key_file,
-    load_se_public_key_file, load_secret_key_file, load_tpm2_public_key_file,
-    load_tpm2_quote_attestation_file, probe_linux_hw_rot, probe_linux_hw_rot_with_tpm2_cap,
-    read_bounded, save_public_key_file, save_secret_key_file, save_tpm2_public_key_file,
+    decode_hex_fixed, encode_hex, evaluate_tpm2_pcr_check, exec_verified_command,
+    execute_transient_attestation_quote, generate_keypair, handle_stdio_signer_request,
+    hash_file_pinned, load_fido2_assertion_file, load_fido2_public_key_file,
+    load_linux_hw_public_key_file, load_public_key_file, load_se_public_key_file,
+    load_secret_key_file, load_tpm2_pcr_baseline_file, load_tpm2_pcr_planned_update_file,
+    load_tpm2_public_key_file, load_tpm2_quote_attestation_file, probe_linux_hw_rot,
+    probe_linux_hw_rot_with_tpm2_cap, read_bounded, save_public_key_file, save_secret_key_file,
+    save_tpm2_pcr_baseline_file, save_tpm2_pcr_planned_update_file, save_tpm2_public_key_file,
     save_tpm2_quote_attestation_file, sha256_bytes, sha256_file, sign_payload,
-    sign_payload_external_with_verifier, verify_envelope, verify_fido2_assertion,
-    verify_tpm2_quote_attestation_struct, verify_tree_manifest, AppleSecureEnclaveVerifier,
-    DefenseLayer, ExecGateRequest, ExternalSignOptions, ExternalSignerTransport,
+    sign_payload_external_with_verifier, sign_tpm2_pcr_planned_update, validate_key_id,
+    verify_envelope, verify_fido2_assertion, verify_tpm2_quote_attestation_struct,
+    verify_transient_quote_result_for_baseline, verify_tree_manifest, AppleSecureEnclaveVerifier,
+    DefenseLayer, EvidenceTier, ExecGateRequest, ExternalSignOptions, ExternalSignerTransport,
     HardwareAttestationVerifier, HostBinding, HostContext, LinuxHwAttestationVerifier,
-    NvSafeDeviceTpm2Transport, PcrSelectionSha256, PreSignEnvelope, SignRequest,
-    SocketTpm2Transport, SoftwareTpm2ReferenceDevice, SubjectKind, Tpm2TransientHierarchy,
-    VerifyOptions, DEFAULT_SIGNER_TIMEOUT_MS, DEFAULT_TPM2_PERSISTENT_AK_HANDLE,
-    DEFAULT_TPM2_SOCKET_TIMEOUT_MS, MAX_SIGNER_RESPONSE_BYTES,
+    NvSafeDeviceTpm2Transport, PcrBaselineVerdict, PcrSelectionSha256, PreSignEnvelope,
+    SignRequest, SocketTpm2Transport, SoftwareTpm2ReferenceDevice, SubjectKind, Tpm2PcrBaselineV1,
+    Tpm2QuoteAttestationFileV1, Tpm2TransientHierarchy, Tpm2TransientQuoteResult, VerifyOptions,
+    DEFAULT_SIGNER_TIMEOUT_MS, DEFAULT_TPM2_PERSISTENT_AK_HANDLE, DEFAULT_TPM2_SOCKET_TIMEOUT_MS,
+    MAX_PCR_UPDATE_TTL_SECS, MAX_SIGNER_RESPONSE_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -331,6 +337,113 @@ enum TrustCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Sign a bounded planned TPM 2.0 PCR baseline update transition (`Tpm2PcrPlannedUpdateV1`)
+    Tpm2SignPcrUpdate {
+        #[arg(long)]
+        from_baseline: PathBuf,
+        #[arg(long)]
+        to_pcr_digest_hex: Option<String>,
+        #[arg(long)]
+        to_quote_json: Option<PathBuf>,
+        /// Pinned TPM 2.0 public key JSON (`veil-tpm2-pubkey-v1`), required when
+        /// `--to-quote-json` is a standalone `Tpm2QuoteAttestationFileV1`
+        #[arg(long)]
+        to_quote_pubkey: Option<PathBuf>,
+        /// Optional SHA-256 PCR indices (e.g. `0,7`) or 3-byte mask hex (defaults to baseline mask)
+        #[arg(long)]
+        pcrs: Option<String>,
+        /// Optional target evidence tier (defaults to `--from-baseline` evidence tier; downgrades forbidden)
+        #[arg(long)]
+        evidence_tier: Option<String>,
+        /// Optional host identifier to bind into the signed planned update (defaults to `--from-baseline` host_id)
+        #[arg(long)]
+        host_id: Option<String>,
+        #[arg(long)]
+        target_epoch: u64,
+        #[arg(long, default_value_t = 3600)]
+        ttl_secs: u64,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        authority_secret: PathBuf,
+        #[arg(long)]
+        now_unix: Option<u64>,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check live NV-safe TPM 2.0 PCR state against a baseline (or save initial baseline / apply signed planned update)
+    Tpm2PcrCheck {
+        /// Linux TPM2 resource manager char device (e.g. `/dev/tpmrm0`)
+        #[arg(long)]
+        device: Option<PathBuf>,
+        /// Loopback TCP socket of an isolated TPM2 simulator (`127.0.0.1:PORT`)
+        #[arg(long)]
+        socket_tcp: Option<String>,
+        /// Local Unix domain socket of an isolated TPM2 simulator
+        #[arg(long)]
+        socket_unix: Option<PathBuf>,
+        /// In-process deterministic pure-Rust TPM2 reference device (Tier 3)
+        #[arg(long)]
+        software_ref: bool,
+        /// Socket I/O timeout in milliseconds (for `--socket-tcp` / `--socket-unix`)
+        #[arg(long, default_value_t = DEFAULT_TPM2_SOCKET_TIMEOUT_MS)]
+        timeout_ms: u64,
+        /// Primary hierarchy (`null` or `owner`, default `null`)
+        #[arg(long, default_value = "null")]
+        hierarchy: String,
+        /// SHA-256 PCR indices (e.g. `0,7`) or 3-byte mask hex (defaults to `0,7` on save, or baseline mask on check)
+        #[arg(long)]
+        pcrs: Option<String>,
+        /// Path to `veil-presign.tpm2-pcr-baseline.v1` JSON file
+        #[arg(long)]
+        baseline: PathBuf,
+        /// Optional host identifier to bind on `--save-baseline` or enforce during verification
+        #[arg(long)]
+        host_id: Option<String>,
+        /// Save the PCR baseline from a live NV-safe transient quote (requires `--force` to overwrite an existing file)
+        #[arg(long, default_value_t = false)]
+        save_baseline: bool,
+        /// Permit `--save-baseline` to overwrite an existing baseline file
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Optional authority-signed `Tpm2PcrPlannedUpdateV1` JSON authorizing a planned PCR drift
+        #[arg(long)]
+        planned_update: Option<PathBuf>,
+        /// Root authority public key JSON(s) used to verify `--planned-update`
+        #[arg(long)]
+        authority_public: Vec<PathBuf>,
+        #[arg(long)]
+        now_unix: Option<u64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify (and optionally atomically converge) KeyTrustBundle parity & Kill-Switch revocations across fleet nodes
+    ConvergeCheck {
+        #[arg(long)]
+        authority_bundle: PathBuf,
+        #[arg(long, required = true)]
+        authority_public: Vec<PathBuf>,
+        /// Node bundle entries formatted as `<node_id>=<bundle_path>` (1..=16 nodes)
+        #[arg(long = "node-bundle", required = true)]
+        node_bundles: Vec<String>,
+        /// Optional per-node last-sync UNIX timestamps formatted as `<node_id>=<unix_ts>` (repeatable)
+        #[arg(long = "node-sync-unix")]
+        node_sync_unix: Vec<String>,
+        #[arg(long)]
+        now_unix: Option<u64>,
+        #[arg(long)]
+        max_offline_staleness_secs: Option<u64>,
+        /// Device IDs that must be revoked at Device scope and absent from active_keys on every node
+        #[arg(long = "require-revoked-device")]
+        require_revoked_devices: Vec<String>,
+        /// Atomically update stale node bundle files after verifying authority signature & monotonic epoch advance
+        #[arg(long, default_value_t = false)]
+        sync_to_latest: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Verify a CTAP2 / FIDO2 hardware assertion (authenticatorData || clientDataHash ES256)
     Fido2Verify {
         #[arg(long)]
@@ -353,6 +466,80 @@ fn current_unix_secs() -> Result<u64, String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .map_err(|e| format!("system clock before UNIX_EPOCH: {e}"))
+}
+
+fn default_software_ref_tpm2() -> Result<SoftwareTpm2ReferenceDevice, String> {
+    let mut ref_pcrs = [[0u8; 32]; 24];
+    for (idx, slot) in ref_pcrs.iter_mut().enumerate() {
+        *slot = sha256_bytes(&[b'P', b'C', b'R', idx as u8]);
+    }
+    SoftwareTpm2ReferenceDevice::from_deterministic_seed(
+        sha256_bytes(b"veil-presign-software-ref-seed-v1"),
+        DEFAULT_TPM2_PERSISTENT_AK_HANDLE,
+        ref_pcrs,
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn random_extra_data_32() -> Result<[u8; 32], String> {
+    let mut nonce = [0u8; 32];
+    getrandom::fill(&mut nonce)
+        .map_err(|e| format!("CSPRNG failure generating extra_data: {e}"))?;
+    Ok(nonce)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn with_selected_tpm2_transport<T, F>(
+    device: Option<PathBuf>,
+    socket_tcp: Option<String>,
+    socket_unix: Option<PathBuf>,
+    software_ref: bool,
+    timeout_ms: u64,
+    f: F,
+) -> Result<(T, String), String>
+where
+    F: FnOnce(&mut dyn veil_presign::Tpm2Transport) -> Result<T, String>,
+{
+    let transport_count = usize::from(device.is_some())
+        + usize::from(socket_tcp.is_some())
+        + usize::from(socket_unix.is_some())
+        + usize::from(software_ref);
+    if transport_count != 1 {
+        return Err(
+            "exactly one of --device, --socket-tcp, --socket-unix, or --software-ref must be specified"
+                .to_owned(),
+        );
+    }
+    if let Some(dev_path) = device {
+        let mut transport = NvSafeDeviceTpm2Transport::new(&dev_path).map_err(|e| e.to_string())?;
+        let out = f(&mut transport)?;
+        Ok((out, dev_path.display().to_string()))
+    } else if let Some(addr_str) = socket_tcp {
+        let addr: SocketAddr = addr_str
+            .parse()
+            .map_err(|e| format!("invalid --socket-tcp address '{addr_str}': {e}"))?;
+        let mut transport =
+            SocketTpm2Transport::connect_tcp(addr, timeout_ms).map_err(|e| e.to_string())?;
+        let out = f(&mut transport)?;
+        Ok((out, format!("tcp://{addr}")))
+    } else if let Some(sock_path) = socket_unix {
+        #[cfg(unix)]
+        {
+            let mut transport = SocketTpm2Transport::connect_unix(&sock_path, timeout_ms)
+                .map_err(|e| e.to_string())?;
+            let out = f(&mut transport)?;
+            Ok((out, sock_path.display().to_string()))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (sock_path, timeout_ms);
+            Err("--socket-unix is only supported on Unix platforms".to_owned())
+        }
+    } else {
+        let mut transport = default_software_ref_tpm2()?;
+        let out = f(&mut transport)?;
+        Ok((out, "software_ref".to_owned()))
+    }
 }
 
 fn run(cli: Cli) -> Result<i32, String> {
@@ -1259,6 +1446,491 @@ fn run(cli: Cli) -> Result<i32, String> {
                     );
                 }
                 Ok(0)
+            }
+            TrustCommands::Tpm2SignPcrUpdate {
+                from_baseline,
+                to_pcr_digest_hex,
+                to_quote_json,
+                to_quote_pubkey,
+                pcrs,
+                evidence_tier,
+                host_id,
+                target_epoch,
+                ttl_secs,
+                reason,
+                authority_secret,
+                now_unix,
+                out,
+                json,
+            } => {
+                if ttl_secs == 0 || ttl_secs > MAX_PCR_UPDATE_TTL_SECS {
+                    return Err(format!(
+                        "--ttl-secs must be within 1..={MAX_PCR_UPDATE_TTL_SECS}, got {ttl_secs}"
+                    ));
+                }
+                let target_mode_count =
+                    usize::from(to_pcr_digest_hex.is_some()) + usize::from(to_quote_json.is_some());
+                if target_mode_count != 1 {
+                    return Err(
+                        "exactly one of --to-pcr-digest-hex or --to-quote-json must be specified"
+                            .to_owned(),
+                    );
+                }
+                if to_quote_pubkey.is_some() && to_quote_json.is_none() {
+                    return Err("--to-quote-pubkey requires --to-quote-json".to_owned());
+                }
+
+                let baseline =
+                    load_tpm2_pcr_baseline_file(&from_baseline).map_err(|e| e.to_string())?;
+                if target_epoch <= baseline.baseline_epoch {
+                    return Err(format!(
+                        "--target-epoch ({target_epoch}) must be strictly greater than baseline epoch ({})",
+                        baseline.baseline_epoch
+                    ));
+                }
+                let explicit_tier = match evidence_tier {
+                    Some(raw_tier) => {
+                        let parsed =
+                            EvidenceTier::from_str(&raw_tier).map_err(|e| e.to_string())?;
+                        if parsed > baseline.evidence_tier {
+                            return Err(format!(
+                                "--evidence-tier ({parsed}) downgrades --from-baseline evidence_tier ({})",
+                                baseline.evidence_tier
+                            ));
+                        }
+                        Some(parsed)
+                    }
+                    None => None,
+                };
+                let effective_tier = explicit_tier.unwrap_or(baseline.evidence_tier);
+                let effective_host_id = match (host_id, baseline.host_id.clone()) {
+                    (Some(explicit), Some(base_h)) => {
+                        validate_key_id(&explicit).map_err(|e| e.to_string())?;
+                        if explicit != base_h {
+                            return Err(format!(
+                                "--host-id ({explicit}) does not match --from-baseline host_id ({base_h})"
+                            ));
+                        }
+                        Some(explicit)
+                    }
+                    (Some(explicit), None) => {
+                        validate_key_id(&explicit).map_err(|e| e.to_string())?;
+                        Some(explicit)
+                    }
+                    (None, base_opt) => base_opt,
+                };
+                let baseline_mask = decode_hex_fixed::<3>(&baseline.pcr_mask_hex, "pcr_mask_hex")
+                    .map_err(|e| e.to_string())?;
+                let baseline_selection =
+                    PcrSelectionSha256::from_mask(baseline_mask).map_err(|e| e.to_string())?;
+                let selection = match pcrs {
+                    Some(spec) => {
+                        let parsed =
+                            PcrSelectionSha256::parse_spec(&spec).map_err(|e| e.to_string())?;
+                        if parsed.mask() != baseline_selection.mask() {
+                            return Err(format!(
+                                "--pcrs mask 0x{} does not match --from-baseline mask 0x{}",
+                                encode_hex(&parsed.mask()),
+                                baseline.pcr_mask_hex
+                            ));
+                        }
+                        parsed
+                    }
+                    None => baseline_selection,
+                };
+                let from_digest = decode_hex_fixed::<32>(
+                    &baseline.expected_pcr_digest_sha256,
+                    "expected_pcr_digest_sha256",
+                )
+                .map_err(|e| e.to_string())?;
+
+                let to_digest = if let Some(hex) = to_pcr_digest_hex {
+                    decode_hex_fixed::<32>(&hex, "to_pcr_digest_hex").map_err(|e| e.to_string())?
+                } else {
+                    let quote_path = to_quote_json.expect("validated target_mode_count == 1");
+                    let raw = veil_presign::rotation::read_bounded_regular_string(
+                        &quote_path,
+                        veil_presign::rotation::MAX_TRUST_BUNDLE_BYTES,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if let Ok(tq) = serde_json::from_str::<Tpm2TransientQuoteResult>(&raw) {
+                        if tq.evidence_tier > effective_tier {
+                            return Err(format!(
+                                "--to-quote-json evidence_tier ({}) downgrades target --evidence-tier ({effective_tier})",
+                                tq.evidence_tier
+                            ));
+                        }
+                        let digest = verify_transient_quote_result_for_baseline(&tq, &baseline)
+                            .map_err(|e| e.to_string())?;
+                        if let Some(ref pk_path) = to_quote_pubkey {
+                            let pinned_ak =
+                                load_tpm2_public_key_file(pk_path).map_err(|e| e.to_string())?;
+                            let extra_data =
+                                decode_hex_fixed::<32>(&tq.extra_data_hex, "extra_data_hex")
+                                    .map_err(|e| e.to_string())?;
+                            verify_tpm2_quote_attestation_struct(
+                                &tq.attestation,
+                                &pinned_ak,
+                                &extra_data,
+                                &digest,
+                                selection,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                        digest
+                    } else if let Ok(att) = serde_json::from_str::<Tpm2QuoteAttestationFileV1>(&raw)
+                    {
+                        let pk_path = to_quote_pubkey.ok_or_else(|| {
+                            "standalone Tpm2QuoteAttestationFileV1 in --to-quote-json requires --to-quote-pubkey <PATH> for cryptographic verification"
+                                .to_owned()
+                        })?;
+                        let pinned_ak =
+                            load_tpm2_public_key_file(&pk_path).map_err(|e| e.to_string())?;
+                        if att.evidence_tier > baseline.evidence_tier
+                            || att.evidence_tier > effective_tier
+                        {
+                            return Err(format!(
+                                "--to-quote-json attestation evidence_tier ({}) downgrades baseline/target tier",
+                                att.evidence_tier
+                            ));
+                        }
+                        let parsed = att.parse_tpms_attest().map_err(|e| e.to_string())?;
+                        if parsed.quote_info.pcr_select.mask() != selection.mask()
+                            || parsed.quote_info.pcr_select.selected_indices()
+                                != baseline.pcr_indices
+                        {
+                            return Err(format!(
+                                "--to-quote-json attestation PCR mask 0x{} does not match baseline mask 0x{}",
+                                encode_hex(&parsed.quote_info.pcr_select.mask()),
+                                baseline.pcr_mask_hex
+                            ));
+                        }
+                        let extra_data: [u8; 32] =
+                            parsed.extra_data.as_slice().try_into().map_err(|_| {
+                                format!(
+                                    "--to-quote-json attestation extraData length must be 32 bytes, got {}",
+                                    parsed.extra_data.len()
+                                )
+                            })?;
+                        verify_tpm2_quote_attestation_struct(
+                            &att,
+                            &pinned_ak,
+                            &extra_data,
+                            &parsed.quote_info.pcr_digest,
+                            selection,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        parsed.quote_info.pcr_digest
+                    } else {
+                        return Err(format!(
+                            "could not parse --to-quote-json {} as Tpm2TransientQuoteResult or Tpm2QuoteAttestationFileV1",
+                            quote_path.display()
+                        ));
+                    }
+                };
+
+                let (auth_key_id, auth_sk) =
+                    load_secret_key_file(&authority_secret).map_err(|e| e.to_string())?;
+                let issued = match now_unix {
+                    Some(ts) => ts,
+                    None => current_unix_secs()?,
+                };
+                let expires = issued
+                    .checked_add(ttl_secs)
+                    .ok_or_else(|| "expires_at_unix overflow".to_owned())?;
+
+                let update = sign_tpm2_pcr_planned_update(
+                    selection,
+                    effective_tier,
+                    effective_host_id.as_deref(),
+                    &from_digest,
+                    &to_digest,
+                    target_epoch,
+                    issued,
+                    expires,
+                    &reason,
+                    &auth_key_id,
+                    &auth_sk,
+                )
+                .map_err(|e| e.to_string())?;
+                save_tpm2_pcr_planned_update_file(&out, &update).map_err(|e| e.to_string())?;
+
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&update).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "TPM2_PCR_UPDATE_SIGNED key_id={} evidence_tier={} pcrs={:?} target_epoch={} expires_at_unix={} out={}",
+                        update.key_id,
+                        update.evidence_tier,
+                        update.pcr_indices,
+                        update.target_baseline_epoch,
+                        update.expires_at_unix,
+                        out.display()
+                    );
+                }
+                Ok(0)
+            }
+            TrustCommands::Tpm2PcrCheck {
+                device,
+                socket_tcp,
+                socket_unix,
+                software_ref,
+                timeout_ms,
+                hierarchy,
+                pcrs,
+                baseline,
+                host_id,
+                save_baseline,
+                force,
+                planned_update,
+                authority_public,
+                now_unix,
+                json,
+            } => {
+                let parsed_hierarchy =
+                    Tpm2TransientHierarchy::from_str(&hierarchy).map_err(|e| e.to_string())?;
+                let now = match now_unix {
+                    Some(ts) => ts,
+                    None => current_unix_secs()?,
+                };
+                if let Some(ref h) = host_id {
+                    validate_key_id(h).map_err(|e| e.to_string())?;
+                }
+                let extra_data = random_extra_data_32()?;
+
+                if save_baseline {
+                    if planned_update.is_some() {
+                        return Err(
+                            "--save-baseline and --planned-update are mutually exclusive"
+                                .to_owned(),
+                        );
+                    }
+                    if std::fs::symlink_metadata(&baseline).is_ok() && !force {
+                        return Err(format!(
+                            "refusing to overwrite existing PCR baseline {} without --force",
+                            baseline.display()
+                        ));
+                    }
+                    let pcrs_spec = pcrs.as_deref().unwrap_or("0,7");
+                    let selection =
+                        PcrSelectionSha256::parse_spec(pcrs_spec).map_err(|e| e.to_string())?;
+                    let (quote, _target) = with_selected_tpm2_transport(
+                        device,
+                        socket_tcp,
+                        socket_unix,
+                        software_ref,
+                        timeout_ms,
+                        |transport| {
+                            execute_transient_attestation_quote(
+                                transport,
+                                parsed_hierarchy,
+                                &extra_data,
+                                selection,
+                            )
+                            .map_err(|e| e.to_string())
+                        },
+                    )?;
+                    let saved =
+                        Tpm2PcrBaselineV1::from_transient_quote_with_host(&quote, 1, now, host_id)
+                            .map_err(|e| e.to_string())?;
+                    save_tpm2_pcr_baseline_file(&baseline, &saved).map_err(|e| e.to_string())?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&saved).map_err(|e| e.to_string())?
+                        );
+                    } else {
+                        println!(
+                            "TPM2_PCR_BASELINE_SAVED evidence_tier={} pcrs={:?} epoch={} digest={} nv_written={} residual_handles={} out={}",
+                            saved.evidence_tier,
+                            saved.pcr_indices,
+                            saved.baseline_epoch,
+                            saved.expected_pcr_digest_sha256,
+                            quote.nv_written,
+                            quote.residual_handles,
+                            baseline.display()
+                        );
+                    }
+                    return Ok(0);
+                }
+
+                if force {
+                    return Err("--force is only valid with --save-baseline".to_owned());
+                }
+
+                let existing_baseline =
+                    load_tpm2_pcr_baseline_file(&baseline).map_err(|e| e.to_string())?;
+                let selection = match pcrs {
+                    Some(spec) => {
+                        PcrSelectionSha256::parse_spec(&spec).map_err(|e| e.to_string())?
+                    }
+                    None => {
+                        let mask =
+                            decode_hex_fixed::<3>(&existing_baseline.pcr_mask_hex, "pcr_mask_hex")
+                                .map_err(|e| e.to_string())?;
+                        PcrSelectionSha256::from_mask(mask).map_err(|e| e.to_string())?
+                    }
+                };
+                let loaded_update = match planned_update {
+                    Some(ref update_path) => {
+                        if authority_public.is_empty() {
+                            return Err(
+                                "--planned-update requires at least one --authority-public"
+                                    .to_owned(),
+                            );
+                        }
+                        Some(
+                            load_tpm2_pcr_planned_update_file(update_path)
+                                .map_err(|e| e.to_string())?,
+                        )
+                    }
+                    None => None,
+                };
+                let authority_keys = authority_public
+                    .iter()
+                    .map(|p| load_public_key_file(p))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+
+                let (report, _target) = with_selected_tpm2_transport(
+                    device,
+                    socket_tcp,
+                    socket_unix,
+                    software_ref,
+                    timeout_ms,
+                    |transport| {
+                        evaluate_tpm2_pcr_check(
+                            transport,
+                            parsed_hierarchy,
+                            &extra_data,
+                            selection,
+                            &existing_baseline,
+                            loaded_update.as_ref(),
+                            &authority_keys,
+                            host_id.as_deref(),
+                            now,
+                        )
+                        .map_err(|e| e.to_string())
+                    },
+                )?;
+
+                if report.verdict == PcrBaselineVerdict::PlannedTransitionApproved {
+                    if let Some(ref updated) = report.updated_baseline {
+                        save_tpm2_pcr_baseline_file(&baseline, updated)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "TPM2_PCR_CHECK verdict={} matched={} drift={} transition_applied={} epoch={}->{} nv_written={} residual_handles={} pcrs={:?}",
+                        report.verdict,
+                        report.matched,
+                        report.drift_detected,
+                        report.planned_transition_applied,
+                        report.baseline_epoch_before,
+                        report.baseline_epoch_after,
+                        report.nv_written,
+                        report.residual_handles,
+                        report.pcr_indices
+                    );
+                }
+                if report.verdict.is_accepted() {
+                    Ok(0)
+                } else {
+                    Ok(1)
+                }
+            }
+            TrustCommands::ConvergeCheck {
+                authority_bundle,
+                authority_public,
+                node_bundles,
+                node_sync_unix,
+                now_unix,
+                max_offline_staleness_secs,
+                require_revoked_devices,
+                sync_to_latest,
+                json,
+            } => {
+                let authorities = authority_public
+                    .iter()
+                    .map(|p| load_public_key_file(p))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?;
+                let mut sync_map: HashMap<String, u64> =
+                    HashMap::with_capacity(node_sync_unix.len());
+                for spec in &node_sync_unix {
+                    let (node_id, ts_str) = spec.split_once('=').ok_or_else(|| {
+                        format!("--node-sync-unix must be <node_id>=<unix_ts>, got: {spec}")
+                    })?;
+                    validate_key_id(node_id).map_err(|e| e.to_string())?;
+                    let ts = ts_str.parse::<u64>().map_err(|_| {
+                        format!("invalid UNIX timestamp in --node-sync-unix: {spec}")
+                    })?;
+                    if sync_map.insert(node_id.to_owned(), ts).is_some() {
+                        return Err(format!("duplicate node_id in --node-sync-unix: {node_id}"));
+                    }
+                }
+                let mut nodes = Vec::with_capacity(node_bundles.len());
+                for spec in &node_bundles {
+                    let (node_id, path_str) = spec.split_once('=').ok_or_else(|| {
+                        format!("--node-bundle must be <node_id>=<bundle_path>, got: {spec}")
+                    })?;
+                    let last_sync_unix = sync_map.remove(node_id);
+                    nodes.push(FleetNodeBundleInput {
+                        node_id: node_id.to_owned(),
+                        bundle_path: PathBuf::from(path_str),
+                        last_sync_unix,
+                    });
+                }
+                if let Some((unknown_id, _)) = sync_map.into_iter().next() {
+                    return Err(format!(
+                        "--node-sync-unix references unknown node_id not in --node-bundle: {unknown_id}"
+                    ));
+                }
+                let now = match now_unix {
+                    Some(ts) => ts,
+                    None => current_unix_secs()?,
+                };
+                let report = evaluate_fleet_bundle_convergence(
+                    &authority_bundle,
+                    &authorities,
+                    &nodes,
+                    now,
+                    max_offline_staleness_secs,
+                    &require_revoked_devices,
+                    sync_to_latest,
+                )
+                .map_err(|e| e.to_string())?;
+
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "CONVERGE_CHECK converged={} authority_epoch={} converged_nodes={}/{} synced={}",
+                        report.converged,
+                        report.authority_epoch,
+                        report.converged_count,
+                        report.node_count,
+                        report.synced_count
+                    );
+                }
+                if report.converged {
+                    Ok(0)
+                } else {
+                    Ok(1)
+                }
             }
             TrustCommands::Fido2Verify {
                 assertion,
